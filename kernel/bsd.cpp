@@ -323,26 +323,29 @@ Sys do_mmap(const uint64_t* a) {
   } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
 #ifdef __x86_64__
-    // Apfelkern: a hint at an address that the guest range does not have. macOS has a 47-bit
-    // address space and gives a free hinted address. PartitionAlloc of Chromium reserves
-    // 32 GiB with a hint that is a multiple of 32 GiB above 1 TiB, and it accepts another
-    // address only if it has the same alignment. It tries a few hints and then stops the
-    // process. So the address here gets the alignment of the hint, up to the size of the
-    // request.
-    if (addr && !(addr & (vm::kPage - 1)) && !vm::in_guest(addr)) {
-      uint64_t align = addr & (~addr + 1);  // the lowest set bit of the hint
+    // Apfelkern: two cases that macOS serves from its 47-bit address space.
+    // An anonymous request of 1 GiB or more is a reservation of addresses. Chromium asks for
+    // blocks of 16 GiB and 32 GiB, several in each process. It gets a place in the range for
+    // large reservations (vm.h), at the hinted address if that is free.
+    // A hint outside the low range: PartitionAlloc of Chromium gives a hint that is a
+    // multiple of 32 GiB, and it accepts another address only if it has the same alignment.
+    // It tries a few hints and then stops the process. So the address gets the alignment of
+    // the hint, up to the size of the request.
+    const bool hinted = addr && !(addr & (vm::kPage - 1));
+    uint64_t align = vm::kPage;
+    if (hinted) {
+      align = addr & (~addr + 1);  // the lowest set bit of the hint
       uint64_t size = vm::kPage;
       while (size < len) size <<= 1;
       if (align > size) align = size;
-      // vm::allocate aligns from the start of the guest range (4 GiB), which is the same
-      // for an alignment up to 4 GiB. A larger one is looked for here, from the top down,
-      // so that the low addresses stay for the other requests.
-      uint64_t found = 0;
-      if (align > vm::kGuestLo) {
-        for (uint64_t at = (vm::kGuestHi - len) / align * align; at >= vm::kGuestLo && at >= align; at -= align)
-          if (vm::is_free(at, len)) { found = at; break; }
-      }
-      addr = found ? found : vm::allocate(len, heap ? vm::kHeapRangeLo : vm::kAllocHint, align);
+    }
+    if (anon && len >= (1ull << 30)) {
+      addr = vm::reserve_big(hinted ? addr : 0, len, align);
+      if (!addr) return Sys::fail(d::ENOMEM_);
+    } else if (hinted && !(addr >= vm::kGuestLo && addr < vm::kGuestHi)) {
+      // vm::allocate aligns from the start of the low range (4 GiB). That is the alignment
+      // of the address too, for a request below 1 GiB.
+      addr = vm::allocate(len, heap ? vm::kHeapRangeLo : vm::kAllocHint, align);
       if (!addr) return Sys::fail(d::ENOMEM_);
     } else
 #endif
@@ -1732,6 +1735,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
           return Sys::ok();
         }
+        // Apfelkern: "no limit" is 2^63 - 1 on Darwin and all bits set on Linux.
+        if (rl.rlim_cur >= 0x7fffffffffffffffull) rl.rlim_cur = RLIM_INFINITY;
+        if (rl.rlim_max >= 0x7fffffffffffffffull) rl.rlim_max = RLIM_INFINITY;
         setrlimit(r, &rl);  // best effort
         return Sys::ok();
       }
@@ -1745,6 +1751,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
+      // Apfelkern: the Darwin value of "no limit" (RLIM_INFINITY, 2^63 - 1). Chromium puts
+      // the limit into a signed 64-bit number and stops the process if it does not fit.
+      if (rl.rlim_cur > 0x7fffffffffffffffull) rl.rlim_cur = 0x7fffffffffffffffull;
+      if (rl.rlim_max > 0x7fffffffffffffffull) rl.rlim_max = 0x7fffffffffffffffull;
       memcpy(gp<uint8_t>(a[1]), &rl, 16);
       return Sys::ok();
     }

@@ -156,6 +156,7 @@ void reset() {
   memobj::reset_local();
 #ifdef __x86_64__
   munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Apfelkern
+  munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Apfelkern: the large reservations
 #endif
   mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -171,6 +172,7 @@ void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
 #ifdef __x86_64__
   munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Apfelkern: the nano allocator's regions
+  munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Apfelkern: the large reservations
   // Apfelkern: the kept ranges of the shared cache are in the high range, which the page map
   // does not cover and which nothing but the cache and the commpage is mapped in. They stay
   // as they are, and the low range is emptied whole.
@@ -306,7 +308,7 @@ void release(uint64_t addr, uint64_t len) {
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
 #ifdef __x86_64__
-  if (in_nano(addr, len)) {  // Apfelkern: not reserved, so given back to the host
+  if (in_host_tracked(addr, len)) {  // Apfelkern: not reserved, so given back to the host
     munmap(reinterpret_cast<void*>(addr), len);
     return;
   }
@@ -345,8 +347,9 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   } else if (addr < kGuestLo || (addr & (kPage - 1))) {
     return 1;  // KERN_INVALID_ADDRESS
 #ifdef __x86_64__
-  } else if (in_nano(addr, len)) {
-    // Apfelkern: a region of the nano allocator, at the address it names (vm.h). The host
+  } else if (in_host_tracked(addr, len)) {
+    // Apfelkern: a region of the nano allocator, at the address it names (vm.h), or a place
+    // in the range for large reservations. The host
     // kernel refuses a place that is taken, unless the caller asks to overwrite.
     const int fixed = (flags & 0x4000) ? MAP_FIXED : MAP_FIXED_NOREPLACE;
     void* at = reinterpret_cast<void*>(addr);
@@ -371,6 +374,31 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
        (unsigned long long)len, flags, prot);
   return 0;
 }
+
+#ifdef __x86_64__
+// Apfelkern: see vm.h. The host kernel is the allocator of this range: a mapping with
+// MAP_FIXED_NOREPLACE succeeds only at a free place.
+uint64_t reserve_big(uint64_t hint, uint64_t len, uint64_t align) {
+  len = round_up(len);
+  if (!len || len > kBigHi - kBigLo || align < kPage || (align & (align - 1))) return 0;
+  auto claim = [len](uint64_t at) {
+    void* want = reinterpret_cast<void*>(at);
+    void* got = mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (got == want) return true;
+    if (got != MAP_FAILED) munmap(got, len);
+    return false;
+  };
+  if (hint && !(hint & (align - 1)) && in_big(hint, len) && claim(hint)) return hint;
+  // From the bottom up, in steps that are at least the length and at least 1 GiB, so that a
+  // full range costs a few thousand host calls at most.
+  uint64_t step = (len + align - 1) / align * align;
+  const uint64_t gib = 1ull << 30;
+  if (step < gib) step = (gib + align - 1) / align * align;
+  for (uint64_t at = (kBigLo + align - 1) / align * align; in_big(at, len); at += step)
+    if (claim(at)) return at;
+  return 0;
+}
+#endif
 
 int protect(uint64_t a, uint64_t size, int prot) {
   uint64_t addr = round_down(a), len = round_up(a + size - addr);

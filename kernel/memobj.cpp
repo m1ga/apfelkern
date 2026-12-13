@@ -346,7 +346,10 @@ bool retain(int i, bool* is_immutable = nullptr) {
   return true;
 }
 
-uint32_t port_for(int i) { return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i)); }
+// Apfelkern: no_write, see kEntryNoWrite in memobj.h.
+uint32_t port_for(int i, bool no_write = false) {
+  return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i) | (no_write ? kEntryNoWrite : 0));
+}
 
 void reclaim_dead_remote() {
   if (!g) return;
@@ -875,6 +878,7 @@ void init() { ensure_table(); }
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
 void port_gone(uint64_t index) {
+  index = entry_index(index);  // Apfelkern
   if (!g || index == 0 || index >= kEntries) return;
   __atomic_sub_fetch(&g->entries[index].ports, 1, __ATOMIC_ACQ_REL);
 }
@@ -1197,11 +1201,16 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   ensure_table();
   uint64_t len = vm::round_up(*size);
   if (!len) return 4;
+  // Apfelkern: an entry without VM_PROT_WRITE in its permission gives no writable mapping.
+  bool no_write = !(permission & 2);
   if (parent) {
     uint64_t pidx = 0;
-    if (ipc::kobject_of(parent, &pidx) != mig::Kobj::kMemEntry || !retain(static_cast<int>(pidx))) return 4;
+    if (ipc::kobject_of(parent, &pidx) != mig::Kobj::kMemEntry) return 4;
+    no_write = no_write || entry_no_write(pidx);  // Apfelkern: not more than the parent has
+    pidx = entry_index(pidx);
+    if (!retain(static_cast<int>(pidx))) return 4;
     // A sub-range of an existing entry: share its object (offsets are applied at map).
-    *name = port_for(static_cast<int>(pidx));
+    *name = port_for(static_cast<int>(pidx), no_write);
     return 0;
   }
 
@@ -1220,7 +1229,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         bool imm = false;
         if (retain(lm.entry_id, &imm) && imm) {
           *size = len;
-          *name = port_for(lm.entry_id);
+          *name = port_for(lm.entry_id, no_write);
           ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d",
                (unsigned long long)offset, lm.entry_id);
           return 0;
@@ -1229,7 +1238,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         bool imm = false;
         if (retain(lm.entry_id, &imm) && !imm) {
           *size = len;
-          *name = port_for(lm.entry_id);
+          *name = port_for(lm.entry_id, no_write);
           ILOG(kVm, "memory entry from %#llx: shares entry %d", (unsigned long long)offset, lm.entry_id);
           return 0;
         }
@@ -1243,7 +1252,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       if (shared_id > 0 && retain(shared_id, &imm)) {
         if (!imm) {
           *size = len;
-          *name = port_for(shared_id);
+          *name = port_for(shared_id, no_write);
           ILOG(kVm, "memory entry from %#llx: shares entry %d", (unsigned long long)offset, shared_id);
           return 0;
         }
@@ -1302,7 +1311,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 
   close(fd);
   *size = len;
-  *name = port_for(idx);  // takes over the reference the entry was made with
+  *name = port_for(idx, no_write);  // takes over the reference the entry was made with
   ILOG(kVm, "memory entry %d: %#llx bytes (flags %#x) from %#llx", idx, (unsigned long long)len, permission,
        (unsigned long long)offset);
   return 0;
@@ -1576,6 +1585,7 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
     ipc::port_deallocate(mport);
     return 4;
   }
+  idx = entry_index(idx);  // Apfelkern
   uint64_t addr = *addr_io;
   kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, prot);
   // Release our temporary port (map_entry_remote retained idx for the pending slot).

@@ -107,6 +107,30 @@ To test the guest side with `scripts/boot.sh` and no window:
 
 The window deletes `to-host` after it reads it. On Wayland, a program can set the clipboard only while its window has the focus, so a text from the guest reaches the host clipboard while the user works in the window.
 
+## A large application: Google Chrome
+
+Google Chrome 159 runs in the guest. It shows its window and loads a page over HTTPS.
+The guest cannot open a disk image. Unpack the `.dmg` on the host with `7z` and copy the application folder into `Applications` of the root. `7z` leaves the symbolic links of the image as empty files, so make them again.
+`open -a 'Google Chrome'` does not find the application. Use the path: `open '/Applications/Google Chrome.app'`.
+
+The window writes the log of the kernel to `work/boot/boot.log`, as `scripts/boot.sh` does. The tools of `scripts/dev` read that file.
+The release build of Chrome prints no text for a failed check. It stops at one address with signal 5 for each of them. To find the check, disassemble the code before each return address of the backtrace and read the strings that it loads. The file name and the text of the check are among them.
+The name filter of the log (`--only`) takes exact program names. The helper processes of Chrome have their own names, for example `Google Chrome Helper (Aperitif Renderer)`. Name each one. The folder `Helpers` of the framework lists them.
+
+Chrome found these faults in the kernel:
+
+- `clonefile` on a folder used about 80 KiB of stack for each folder level. A worker thread of the guest has a small stack, and the kernel process stopped with signal 11 and no report. The buffers are on the heap now.
+- PartitionAlloc reserves 32 GiB with `mmap` and a hint that is a multiple of 32 GiB. It accepts another address only with the same alignment. Each process reserves several such blocks, and the low guest range (92 GiB) cannot hold them. `vm.h` has a second range for them, from 1 TiB to 5 TiB (`kBigLo`). An anonymous `mmap` of 1 GiB or more with no fixed address gets its place there, at the hinted address if that is free.
+- A block of 16 GiB that did not fit the default range went into the heap range and filled it. Each `vm_allocate` with a heap tag then failed with `KERN_NO_SPACE`, and CoreServicesStore raised an exception in the main process.
+- A memory entry kept no protection. Chrome tests a read-only handle with a `mach_vm_map` that asks for write access, and it expects `KERN_INVALID_RIGHT`. The port of an entry made without `VM_PROT_WRITE` now carries a mark (`kEntryNoWrite` in `memobj.h`).
+- `getrlimit` gave the Linux value for "no limit" (all bits set). The Darwin value is 2^63 - 1.
+- `thread_selfusage` returned 0. `clock_gettime` of libsystem with `CLOCK_THREAD_CPUTIME_ID` takes 0 as an error.
+- `mach_port_peek` was missing.
+- A message that moves the last send right of the task port (`MOVE_SEND` of `mach_task_self`) removed the name from the task. Each later call through `mach_task_self` failed with `MACH_SEND_INVALID_DEST` ("invalid dest (no such name)" in the log with `--log missing`). The name keeps its last reference now.
+
+An uncaught Objective-C exception on a dispatch queue ends with signal 11 in `_Unwind_RaiseException` of libunwind, not with a clean abort. The unwind entry of `_dispatch_client_callout` in the cache has no usable personality pointer. The fault is a sign of the exception. Look for the cause of the exception in the frames above `objc_exception_throw`.
+`thread_info` on a thread port is not written. Chrome calls it and continues without it.
+
 ## Known state of the picture
 
 The picture shows the menu bar of the Finder, the Sonoma wallpaper, the desktop with the icon of the disk, the Dock with the icons of its applications and the Trash, and the pointer.

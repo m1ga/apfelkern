@@ -961,6 +961,15 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
       break;
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
+      // Apfelkern: the name of the task's own port keeps its last reference, as
+      // port_deallocate and port_mod_refs keep it. On XNU this name is pinned. Chromium
+      // sends its task port with MOVE_SEND. Without the name, each later call to the
+      // kernel through mach_task_self fails with MACH_SEND_INVALID_DEST.
+      if (name == kTaskName && e->send_urefs == 1 && p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask) {
+        p.srights++;
+        *right_out = R_SEND;
+        break;
+      }
       if (--e->send_urefs == 0 && !e->recv && !e->sonce) free_name(name);
       *right_out = R_SEND;
       break;
@@ -2638,6 +2647,20 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
     *member_name = idx ? name_of(idx) : name;
   }
   return true;
+}
+
+// Apfelkern: see ipc.h.
+int peek_message(uint32_t name, uint32_t* seqno, uint32_t* size, uint32_t* id) {
+  IpcHold h;
+  bool bad;
+  uint32_t port = ready_port(name, &bad);
+  if (bad) return 17;   // KERN_INVALID_RIGHT
+  if (!port) return 5;  // KERN_FAILURE: no message
+  const Port& p = g->ports[port];
+  *seqno = p.seqno;  // the number that the receive gives this message
+  *size = msg_size(p.head);
+  *id = p.head->id;
+  return 0;
 }
 
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size) {

@@ -147,6 +147,11 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
+// Apfelkern: mach_port_peek. The first message in the queue of the receive right `name`
+// of the calling task: its sequence number, its size and its msgh_id. Returns a
+// kern_return_t: KERN_FAILURE (5) if the queue is empty, KERN_INVALID_RIGHT (17) if the
+// name is not a receive right or a port set.
+int peek_message(uint32_t name, uint32_t* seqno, uint32_t* size, uint32_t* id);
 // Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
 uint64_t receive_into(uint32_t name, uint64_t options, uint64_t buf, uint32_t size, uint32_t* out_size);
 

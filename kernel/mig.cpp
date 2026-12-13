@@ -688,6 +688,18 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
+        // Apfelkern: the protection of the named entry, as XNU tests it. VM_PROT_IS_MASK
+        // (0x40) in a protection asks for the part that the entry has, with no error.
+        if (memobj::entry_no_write(idx)) {
+          int32_t max = arg<int32_t>(rq, 44);
+          if (cur & 0x40) cur &= ~2;
+          if (max & 0x40) max &= ~2;
+          if ((cur | max) & 2) {
+            n = r.simple(17);  // KERN_INVALID_RIGHT
+            return 0;
+          }
+        }
+        idx = memobj::entry_index(idx);
         int kr = (target_task != ipc::current_task())
                      ? memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags,
                                                 arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
@@ -703,7 +715,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         if (!kr) {
           uint64_t idx = 0;
           if (ipc::kobject_of(mport, &idx) == Kobj::kMemEntry)
-            kr = memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags, 0, false, cur & 7);
+            kr = memobj::map_entry_remote(target_task, memobj::entry_index(idx) /* Apfelkern */, &addr, size, mask, flags, 0, false, cur & 7);
           else
             kr = KERN_INVALID_ARGUMENT;
           ipc::port_deallocate(mport);
@@ -819,6 +831,36 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int kr = memobj::vm_copy(src, size, dst);
       n = r.simple(kr);
+      return 0;
+    }
+    case gen::MIG_mach_port_peek: {
+      // Apfelkern: (name, trailer_type, request_seqno, trailer_infoCnt) -> request_seqno,
+      // msg_size, msg_id, trailer_info. The routine tells if a receive right has a message,
+      // and takes none out. XNU returns KERN_FAILURE for an empty queue. WaitableEvent of
+      // Chromium calls it and stops the process on each other error.
+      if (kind != Kobj::kTask || static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint32_t want = arg<uint32_t>(rq, 8);
+      uint32_t cnt = arg<uint32_t>(rq, 12);
+      uint32_t seqno = 0, size = 0, id = 0;
+      int kr = ipc::peek_message(arg<uint32_t>(rq, 0), &seqno, &size, &id);
+      if (!kr && want && want != seqno) kr = 5;  // KERN_FAILURE: no message with that number
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      // The trailer: its smallest form (mach_msg_trailer_t: type 0, size 8).
+      if (cnt > 8) cnt = 8;
+      const uint32_t trailer[2] = {0, 8};
+      uint8_t out[24] = {};
+      memcpy(out, &seqno, 4);
+      memcpy(out + 4, &size, 4);
+      memcpy(out + 8, &id, 4);
+      memcpy(out + 12, &cnt, 4);
+      memcpy(out + 16, trailer, cnt);
+      n = r.simple(KERN_SUCCESS, out, 16 + ((cnt + 3) & ~3u));
       return 0;
     }
     case gen::MIG_mach_port_get_refs: {

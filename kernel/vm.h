@@ -40,13 +40,30 @@ inline uint64_t round_down(uint64_t v) { return v & ~(kPage - 1); }
 inline constexpr uint64_t kNanoLo = 0x600000000000ull;
 inline constexpr uint64_t kNanoHi = 0x600800000000ull;  // 64 regions
 inline bool in_nano(uint64_t a, uint64_t len) { return a >= kNanoLo && a <= kNanoHi && len <= kNanoHi - a; }
+// The range for large reservations of addresses, from 1 TiB to 5 TiB. A process of Chromium
+// reserves several blocks of 16 GiB and 32 GiB with no access (the pools of PartitionAlloc,
+// the cage of V8), and the low range (92 GiB) cannot hold them. An anonymous mmap of 1 GiB
+// or more with no fixed address gets its place here (reserve_big). The hints of
+// PartitionAlloc are in this range (a multiple of 32 GiB above 1 TiB), so a free hinted
+// address is given as on macOS. As in the nano range, nothing is reserved here and the page
+// map does not cover it: the host kernel says what is mapped.
+inline constexpr uint64_t kBigLo = 0x010000000000ull;
+inline constexpr uint64_t kBigHi = 0x050000000000ull;
+inline bool in_big(uint64_t a, uint64_t len) { return a >= kBigLo && a <= kBigHi && len <= kBigHi - a; }
+// The ranges that the host kernel keeps the map of (no reservation, no page map).
+inline bool in_host_tracked(uint64_t a, uint64_t len) { return in_nano(a, len) || in_big(a, len); }
 inline bool in_guest(uint64_t a) {
-  return (a >= kGuestLo && a < kGuestHi) || (a >= kHighLo && a < kHighHi) || (a >= kNanoLo && a < kNanoHi);
+  return (a >= kGuestLo && a < kGuestHi) || (a >= kHighLo && a < kHighHi) || (a >= kNanoLo && a < kNanoHi) ||
+         (a >= kBigLo && a < kBigHi);
 }
 inline bool range_in_guest(uint64_t a, uint64_t len) {
   return (a >= kGuestLo && a <= kGuestHi && len <= kGuestHi - a) ||
-         (a >= kHighLo && a <= kHighHi && len <= kHighHi - a) || in_nano(a, len);
+         (a >= kHighLo && a <= kHighHi && len <= kHighHi - a) || in_host_tracked(a, len);
 }
+// Reserves len bytes with no access in the range for large reservations and returns the
+// address, or 0. It gives `hint` if that is in the range, has the alignment and is free.
+// align is a power of two >= kPage.
+uint64_t reserve_big(uint64_t hint, uint64_t len, uint64_t align);
 #else
 inline constexpr uint64_t kPage = 0x4000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO

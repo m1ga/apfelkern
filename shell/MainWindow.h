@@ -2,6 +2,7 @@
 
 // The window: starts ikernel as a child process, shows its screen and its log.
 #pragma once
+#include <QFile>
 #include <QMainWindow>
 #include <QProcess>
 #include <QStringList>
@@ -57,6 +58,7 @@ class MainWindow : public QMainWindow {
 
   Options options_;
   QProcess process_;
+  QFile kernelLog_;  // the log of the kernel as a file in the scratch folder (boot.log)
   ClipboardShare* clipboard_;
   PanelLink* link_;
   PanelView* view_;

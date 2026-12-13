@@ -606,8 +606,25 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::fail(d::ENOTSUP_);
       return true;
     case B_thread_selfusage:
+#ifdef __x86_64__
+    {
+      // Apfelkern: the processor time of the calling thread, in the units of
+      // mach_absolute_time (nanoseconds on x86_64). clock_gettime of libsystem with
+      // CLOCK_THREAD_CPUTIME_ID takes the value 0 as an error, and Chromium stops the
+      // process then. A guest thread is a host thread, so the host has the number.
+      struct timespec ts {};
+      uint64_t ns = 1;
+      if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) {
+        ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+        if (!ns) ns = 1;
+      }
+      *out = Sys::ok(ns);
+      return true;
+    }
+#else
       *out = Sys::ok(0);
       return true;
+#endif
     case B_thread_selfcounts:
       if (a[1] && a[2]) memset(gp<uint8_t>(a[1]), 0, a[2]);
       *out = Sys::ok();

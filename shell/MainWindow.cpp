@@ -78,7 +78,15 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   process_.setChildProcessModifier([] { setpgid(0, 0); });
   process_.setProcessChannelMode(QProcess::MergedChannels);
   connect(&process_, &QProcess::readyReadStandardOutput, this, [this] {
-    while (process_.canReadLine()) log(QString::fromLocal8Bit(process_.readLine()).trimmed());
+    while (process_.canReadLine()) {
+      const QByteArray line = process_.readLine();
+      // The same lines as scripts/boot.sh writes: the tools of scripts/dev read this file.
+      if (kernelLog_.isOpen()) {
+        kernelLog_.write(line);
+        kernelLog_.flush();
+      }
+      log(QString::fromLocal8Bit(line).trimmed());
+    }
   });
   connect(&process_, &QProcess::started, this, [this] {
     log(tr("shell: started %1 (pid %2)").arg(options_.kernel).arg(process_.processId()));
@@ -152,6 +160,11 @@ void MainWindow::startKernel() {
   if (!options_.only.isEmpty()) args << QStringLiteral("--only") << options_.only;
   args << options_.extra << options_.program;
   frames_ = 0;
+  kernelLog_.close();
+  if (!options_.scratch.isEmpty()) {
+    kernelLog_.setFileName(options_.scratch + QStringLiteral("/boot.log"));
+    if (!kernelLog_.open(QIODevice::WriteOnly | QIODevice::Truncate)) log(tr("shell: cannot write %1").arg(kernelLog_.fileName()));
+  }
   log(tr("shell: %1 %2").arg(options_.kernel, args.join(QLatin1Char(' '))));
   process_.start(options_.kernel, args);
 }

@@ -23,6 +23,15 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
 
+// Apfelkern: what the port of a memory entry carries (its kernel object data). The low bits
+// are the index of the entry. kEntryNoWrite is set if the entry was made without
+// VM_PROT_WRITE: XNU keeps a protection for each named entry, and mach_vm_map with a current
+// or maximum protection that the entry does not have returns KERN_INVALID_RIGHT. Chromium
+// tests a read-only shared memory handle this way and stops the process if the map works.
+inline constexpr uint64_t kEntryNoWrite = 1ull << 32;
+inline uint64_t entry_index(uint64_t data) { return data & 0xffffffffull; }
+inline bool entry_no_write(uint64_t data) { return (data & kEntryNoWrite) != 0; }
+
 // mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
