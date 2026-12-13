@@ -64,7 +64,7 @@ Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue 
 | `link/panel_link.h` | The message numbers of the panel link, plain C, for both sides |
 | `scripts/dev/` | Debug tools for a running boot: picture, input, named stacks, code of a cache image |
 | `docs/desktop-debugging.md` | The debug methods and the findings of the desktop work |
-| `tools/fwprep/` | The firmware tool (Go, cgo for LZFSE). Apfelkern files: `x86_64.go` (x86_64 cache, Rosetta cryptex), `intel.go`, `intel_cryptex.go`, `intel_registry.go`, `intel_session.go` and `intel_hardware.go` (the Intel installer package, its cryptex, the registry of the Intel Mac, the install step of the session program with the desktop defaults, and the parts for missing hardware that it disables), and their tests. |
+| `tools/fwprep/` | The firmware tool (Go, cgo for LZFSE). Apfelkern files: `x86_64.go` (x86_64 cache, Rosetta cryptex), `intel.go`, `intel_cryptex.go`, `intel_registry.go`, `intel_session.go` and `intel_hardware.go` (the Intel installer package, its cryptex, the registry of the Intel Mac, the install step of the session program with the desktop defaults, and the parts for missing hardware that it disables), and their tests. `appimage.go` reads a disk image with compressed chunks and its HFS+ or APFS volume, and installs the applications of it (`fwprep app`). |
 | `spikes/p0probe.c` | The host probe: trap, `gs` base, address space, threads, `fork` |
 | `scripts/` | Build and test scripts, the firmware download, `macho-archs.py`, `mkmacho.py` |
 | `work/`, `build/` | Firmware and build outputs. Git ignores both. |
@@ -94,6 +94,7 @@ build/host/fwprep cacheinfo FILE                         # header facts of a sha
 build/host/fwprep intel -root work/root-intel work/intel/InstallAssistant.pkg   # the Intel root of macOS 26 (26 GB, 3 minutes)
 scripts/test-root.sh work/root-intel   # the same checks on the Intel root
 build/host/fwprep intel -registry work/root-intel   # write the registry and the identity of the Intel root again
+build/host/fwprep app -root work/root-intel IMAGE.dmg   # put the applications of a disk image into Applications of the root (-ls: only list them)
 scripts/build-session.sh          # guest/session -> build/guest-session/apfelkern-session (clang, ld64.lld, python3, no SDK)
 scripts/boot.sh --log trap --only loginwindow   # then: grep -a 'apfelkern-session:' work/boot/boot.log (display, spaces, windows)
 scripts/sign-entitlements.py PROGRAM ENTITLEMENTS.plist   # ad hoc signature with entitlements (build-session.sh runs it)

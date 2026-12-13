@@ -7,6 +7,7 @@
 #include <QPainter>
 #include <QDragEnterEvent>
 #include <QDropEvent>
+#include <QFocusEvent>
 #include <QMimeData>
 #include <QUrl>
 #include <QWheelEvent>
@@ -141,7 +142,21 @@ void PanelView::wheelEvent(QWheelEvent* e) {
 
 void PanelView::key(QKeyEvent* e, bool down) {
   if (e->isAutoRepeat()) return;  // the guest makes its own repeats
-  if (const quint32 usage = hidUsage(e->key())) link_->sendKey(0x07, usage, down);
+  const quint32 usage = hidUsage(e->key());
+  if (!usage) return;
+  if (down) keysDown_.insert(usage);
+  else keysDown_.remove(usage);
+  link_->sendKey(0x07, usage, down);
+}
+
+// The window gets no release event for a key that the user lets go after the focus went to
+// another window (Alt of Alt-Tab, for example). The guest then held the key as pressed: its
+// Option key stayed down and each typed letter gave a special character. So each key that is
+// down goes up when the focus leaves.
+void PanelView::focusOutEvent(QFocusEvent* e) {
+  for (const quint32 usage : std::as_const(keysDown_)) link_->sendKey(0x07, usage, false);
+  keysDown_.clear();
+  QWidget::focusOutEvent(e);
 }
 
 void PanelView::keyPressEvent(QKeyEvent* e) { key(e, true); }

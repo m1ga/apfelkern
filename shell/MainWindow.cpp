@@ -2,7 +2,12 @@
 
 #include "MainWindow.h"
 
+#include <filesystem>
+#include <system_error>
+
 #include <QApplication>
+#include <QFocusEvent>
+#include <QKeyEvent>
 #include <QDockWidget>
 #include <QFileInfo>
 #include <QFontDatabase>
@@ -197,7 +202,15 @@ QString freeName(const QString& folder, const QString& name) {
 // many files it could not copy.
 int copyTree(const QString& from, const QString& to) {
   const QFileInfo info(from);
-  if (info.isSymLink()) return QFile::link(info.symLinkTarget(), to) ? 0 : 1;
+  // The link with the target as it is written. QFileInfo::symLinkTarget gives an absolute
+  // path of the host, which names nothing in the system.
+  if (info.isSymLink()) {
+    std::error_code error;
+    const auto target = std::filesystem::read_symlink(std::filesystem::path(from.toStdString()), error);
+    if (error) return 1;
+    std::filesystem::create_symlink(target, std::filesystem::path(to.toStdString()), error);
+    return error ? 1 : 0;
+  }
   if (!info.isDir()) return QFile::copy(from, to) ? 0 : 1;
   if (!QDir().mkpath(to)) return 1;
   int failed = 0;
@@ -208,14 +221,65 @@ int copyTree(const QString& from, const QString& to) {
 
 }  // namespace
 
-// The files go to the Desktop folder of the guest user, where the Finder shows them. The
-// kernel tells the guest about the new files (kernel/arch/x86_64/fsevents.cpp). The copy
-// runs in a thread of its own, so that a large file does not stop the window.
+void MainWindow::testFocusLoss() {
+  QKeyEvent alt(QEvent::KeyPress, Qt::Key_Alt, Qt::AltModifier);
+  QKeyEvent a(QEvent::KeyPress, Qt::Key_A, Qt::AltModifier, QStringLiteral("a"));
+  QApplication::sendEvent(view_, &alt);
+  QApplication::sendEvent(view_, &a);
+  QFocusEvent out(QEvent::FocusOut, Qt::ActiveWindowFocusReason);
+  QApplication::sendEvent(view_, &out);
+}
+
+// A disk image (.dmg) holds an application to install. The system cannot attach an image,
+// so the firmware tool reads it on the host and puts each application of it into the
+// Applications folder of the system (tools/fwprep/appimage.go). If that fails, the image
+// goes to the Desktop as any other file.
+void MainWindow::installImage(const QString& image) {
+  const QString name = QFileInfo(image).fileName();
+  if (options_.fwprep.isEmpty()) {
+    log(tr("shell: fwprep is missing, so %1 is not installed. It goes to the Desktop.").arg(name));
+    copyToDesktop({image});
+    return;
+  }
+  log(tr("shell: installing the applications of %1").arg(name));
+  auto* tool = new QProcess(this);
+  connect(tool, &QProcess::finished, this, [this, tool, image, name](int status, QProcess::ExitStatus how) {
+    const QStringList lines = QString::fromLocal8Bit(tool->readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    const QString errors = QString::fromLocal8Bit(tool->readAllStandardError()).trimmed();
+    tool->deleteLater();
+    if (how == QProcess::NormalExit && status == 0) {
+      for (const QString& line : lines) log(QStringLiteral("shell: ") + line);
+      return;
+    }
+    log(tr("shell: %1 is not installed: %2").arg(name, errors.isEmpty() ? tr("fwprep failed") : errors));
+    copyToDesktop({image});
+  });
+  connect(tool, &QProcess::errorOccurred, this, [this, tool, image, name](QProcess::ProcessError error) {
+    if (error != QProcess::FailedToStart) return;
+    tool->deleteLater();
+    log(tr("shell: cannot start %1, so %2 goes to the Desktop").arg(options_.fwprep, name));
+    copyToDesktop({image});
+  });
+  tool->start(options_.fwprep, {QStringLiteral("app"), QStringLiteral("-root"), options_.root, image});
+}
+
 void MainWindow::dropFiles(const QStringList& paths) {
   if (options_.root.isEmpty() || process_.state() == QProcess::NotRunning) {
     log(tr("shell: a file can be dropped only while the system runs"));
     return;
   }
+  QStringList files;
+  for (const QString& path : paths) {
+    if (path.endsWith(QStringLiteral(".dmg"), Qt::CaseInsensitive) && QFileInfo(path).isFile()) installImage(path);
+    else files.append(path);
+  }
+  if (!files.isEmpty()) copyToDesktop(files);
+}
+
+// The files go to the Desktop folder of the guest user, where the Finder shows them. The
+// kernel tells the guest about the new files (kernel/arch/x86_64/fsevents.cpp). The copy
+// runs in a thread of its own, so that a large file does not stop the window.
+void MainWindow::copyToDesktop(const QStringList& paths) {
   // The user that fwprep makes (tools/fwprep/intel_session.go, intelSessionUser).
   const QString desktop = options_.root + QStringLiteral("/Users/darwin/Desktop");
   if (!QFileInfo(desktop).isDir()) {

@@ -4,6 +4,7 @@
 // keyboard into the link's input messages.
 #pragma once
 #include <QImage>
+#include <QSet>
 #include <QStringList>
 #include <QWidget>
 
@@ -37,6 +38,7 @@ class PanelView : public QWidget {
   void wheelEvent(QWheelEvent*) override;
   void keyPressEvent(QKeyEvent*) override;
   void keyReleaseEvent(QKeyEvent*) override;
+  void focusOutEvent(QFocusEvent*) override;
 
  private:
   QRectF pictureRect() const;
@@ -45,6 +47,7 @@ class PanelView : public QWidget {
 
   PanelLink* link_;
   QImage image_;
+  QSet<quint32> keysDown_;  // the usages of the keys that the guest holds as pressed
   bool on_ = true;
   bool inside_ = false;  // the last pointer position was on the picture
 };

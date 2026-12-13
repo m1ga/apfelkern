@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSocketNotifier>
+#include <QStandardPaths>
 #include <QTimer>
 
 #include <signal.h>
@@ -33,6 +34,8 @@ int main(int argc, char** argv) {
       {QStringLiteral("kernel-arg"), QStringLiteral("One more ikernel argument (repeat for more)."), QStringLiteral("arg")},
       {QStringLiteral("no-start"), QStringLiteral("Do not start the kernel when the window opens.")},
       {QStringLiteral("grab"), QStringLiteral("Test: save the window with its first frame to this file and quit."), QStringLiteral("file")},
+      {QStringLiteral("fwprep"), QStringLiteral("The firmware tool, which installs a dropped disk image. Default: fwprep beside this program, in build/host, or in the PATH."), QStringLiteral("path")},
+      {QStringLiteral("test-focus-loss"), QStringLiteral("Test: press Option and A in the picture, then take the focus away from it.")},
       {QStringLiteral("test-drop"), QStringLiteral("Test: one second after the start, copy this file into the system as a drop on the window does (repeat for more)."), QStringLiteral("file")},
       {QStringLiteral("grab-configuration"), QStringLiteral("Test: save a picture of the configuration dialog to this file and quit."), QStringLiteral("file")},
   });
@@ -67,6 +70,12 @@ int main(int argc, char** argv) {
   if (parser.isSet(QStringLiteral("port"))) o.port = parser.value(QStringLiteral("port")).toUShort();
   o.extra = parser.values(QStringLiteral("kernel-arg"));
   o.grab = parser.value(QStringLiteral("grab"));
+  o.fwprep = parser.value(QStringLiteral("fwprep"));
+  if (o.fwprep.isEmpty()) {
+    for (const QString& path : {bin.filePath(QStringLiteral("fwprep")), bin.filePath(QStringLiteral("../host/fwprep"))})
+      if (o.fwprep.isEmpty() && QFileInfo(path).isExecutable()) o.fwprep = QFileInfo(path).canonicalFilePath();
+    if (o.fwprep.isEmpty()) o.fwprep = QStandardPaths::findExecutable(QStringLiteral("fwprep"));
+  }
   if (!parser.positionalArguments().isEmpty()) o.program = parser.positionalArguments().first();
 
   // Ctrl-C and a closed terminal end the program as a closed window does, so that the window
@@ -97,5 +106,6 @@ int main(int argc, char** argv) {
   if (!parser.isSet(QStringLiteral("no-start"))) window.startKernel();
   const QStringList drops = parser.values(QStringLiteral("test-drop"));
   if (!drops.isEmpty()) QTimer::singleShot(1000, &window, [&window, drops] { window.dropFiles(drops); });
+  if (parser.isSet(QStringLiteral("test-focus-loss"))) QTimer::singleShot(1500, &window, [&window] { window.testFocusLoss(); });
   return app.exec();
 }

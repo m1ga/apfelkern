@@ -110,8 +110,8 @@ The window deletes `to-host` after it reads it. On Wayland, a program can set th
 ## A large application: Google Chrome
 
 Google Chrome 159 runs in the guest. It shows its window and loads a page over HTTPS.
-The guest cannot open a disk image. Unpack the `.dmg` on the host with `7z` and copy the application folder into `Applications` of the root. `7z` leaves the symbolic links of the image as empty files, so make them again.
-`open -a 'Google Chrome'` does not find the application. Use the path: `open '/Applications/Google Chrome.app'`.
+The guest cannot open a disk image. `fwprep app -root work/root-intel IMAGE.dmg` reads the image on the host and puts each application of it into `Applications` of the root. The window runs this command when the user drops a `.dmg` on it.
+`open -a 'Google Chrome'` finds the application after the next start of the system. If it does not find an application that is new, use the path: `open '/Applications/Google Chrome.app'`.
 
 The window writes the log of the kernel to `work/boot/boot.log`, as `scripts/boot.sh` does. The tools of `scripts/dev` read that file.
 The release build of Chrome prints no text for a failed check. It stops at one address with signal 5 for each of them. To find the check, disassemble the code before each return address of the backtrace and read the strings that it loads. The file name and the text of the check are among them.

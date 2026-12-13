@@ -16,6 +16,7 @@
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //	fwprep cacheinfo FILE                                     Apfelkern: a shared cache's header
 //	fwprep intel -root DIR PKG                                Apfelkern: a root from the Intel installer package
+//	fwprep app -root DIR IMAGE.dmg                            Apfelkern: the applications of a disk image into the root
 //
 // Apfelkern: install and cache take -arch x86_64 for the x86_64 cache (x86_64.go).
 //
@@ -58,6 +59,8 @@ func main() {
 		err = cacheInfoCmd(os.Args[2:])
 	case "intel": // Apfelkern
 		err = intelCmd(os.Args[2:])
+	case "app": // Apfelkern
+		err = appCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -80,6 +83,7 @@ func usage() {
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
        fwprep cacheinfo FILE
-       fwprep intel -root DIR | -ls | -get MEMBER | -system DIR | -cryptex DIR InstallAssistant.pkg`)
+       fwprep intel -root DIR | -ls | -get MEMBER | -system DIR | -cryptex DIR InstallAssistant.pkg
+       fwprep app -root DIR | -ls IMAGE.dmg`)
 	os.Exit(2)
 }
