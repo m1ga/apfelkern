@@ -10,7 +10,6 @@
 // Not filled yet (PLAN.md, phase 3):
 //   - the signature (0x000): the header gives 16 bytes and no value
 //   - the processor family (0x040): which family a translated process sees is not known yet
-//   - the gettimeofday data (0x06C.., 0x0D0): generation 0 sends libsystem to the system call
 //   - the text page at +0x1000 (the preemption-free zone of the atomic queues)
 #include "commpage.h"
 
@@ -147,6 +146,24 @@ void install() {
   clock_gettime(CLOCK_REALTIME, &now);
   const uint64_t wall_us = static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
   put<uint64_t>(p, 0x0C8, wall_us - absolute_time() / 1000);  // boot time
+  // The gettimeofday data (_COMM_PAGE_NEWTIMEOFDAY_DATA, 0x0D0): the absolute time of a time
+  // stamp, its wall clock time as seconds and a 64-bit fraction, the fraction of a second
+  // that one tick is, and for how many ticks the stamp is good. __commpage_gettimeofday of
+  // libsystem_kernel computes seconds:fraction = stamp + scale * (now - tick). With a tick
+  // of 0 or an old stamp it makes the system call. Chromium asks for the time some hundred
+  // thousand times in a minute, and each call was a trap.
+  // XNU writes a new stamp at each clock update. This page is private to the process and
+  // nothing writes it again, so the stamp never gets old. A step of the host clock after
+  // the start of a process does not reach that process.
+  const uint64_t t0 = absolute_time();
+  clock_gettime(CLOCK_REALTIME, &now);
+  const uint64_t t1 = absolute_time();
+  const uint64_t scale = 18446744073ull;  // 2^64 / 10^9: a tick is one nanosecond
+  put<uint64_t>(p, 0x0D0, t0 + (t1 - t0) / 2);                             // TimeStamp_tick
+  put<uint64_t>(p, 0x0D8, static_cast<uint64_t>(now.tv_sec));              // TimeStamp_sec
+  put<uint64_t>(p, 0x0E0, static_cast<uint64_t>(now.tv_nsec) * scale);     // TimeStamp_frac
+  put<uint64_t>(p, 0x0E8, scale);                                          // Ticks_scale
+  put<uint64_t>(p, 0x0F0, ~0ull);                                          // Ticks_per_sec: no end
   mprotect(p, vm::kPage, PROT_READ);
   ILOG(kLoad, "commpage caps %#llx ncpu %d mem %llu tsc scale %#x", (unsigned long long)caps, ncpu,
        (unsigned long long)mem, g_base.scale);

@@ -35,7 +35,7 @@ Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue 
 | `guest/session/` (`apfelkern-session`) | Works. It replaces `loginwindow`, opens the user session and starts the Dock and the Finder. `fwprep` installs it under the name `loginwindow`, because `WindowServer` asks for this name. |
 | Keys, wheel, right mouse button | Work with scripted input (`scripts/dev/input.py`). Not tested in the real window. |
 | Debug probes, `thread_get_state` | Written, not reached by a test. |
-| AVX machine context for the guest, `gettimeofday` data in the commpage | Not written. |
+| AVX machine context for the guest | Not written. |
 
 ## Rules that do not change
 
@@ -131,6 +131,7 @@ The `seccomp` filter depends on this fact: it traps a system call by the address
 - Pages are 4 KiB on both sides. `ikernel` on arm64 uses 16 KiB guest pages (`vm::kPage`).
 - The memory manager. `vm::in_guest` accepts the low range (4 GiB to 96 GiB), the high range, and the range of the nano allocator of libmalloc at `0x600000000000` (32 GiB). The page bitmap of `vm.cpp` covers the low range only, so `vm::mark` ignores the high range.
 - Static programs. `proc.cpp` starts a program with `LC_UNIXTHREAD` at its own entry point, with no dyld and no shared cache. iDroid has no such path.
+- The time of day. `commpage.cpp` writes one time stamp for `gettimeofday` when a process starts, and the stamp has no end. The guest computes the time from it with no system call. A step of the host clock does not reach a process that runs.
 - The time base. `mach_absolute_time` counts nanoseconds on x86_64 (`commpage.h`, timebase 1/1). libsystem computes it from the time stamp counter and the commpage. `commpage.cpp` measures the counter rate once at start, and `commpage::absolute_time` uses the same formula.
 - Fast system calls. The loader rewrites the `syscall` sites of libsystem_kernel and the cache dyld to jump to `idroid_fast_syscall_entry` (`entry.S`). The offsets in `entry.S` match `ThreadHost` and the bionic `ucontext_t`. `signals.h` asserts them. `APFELKERN_NO_FAST_SYSCALL=1` turns the rewrite off.
 - Host calls in the dispatch path are expensive. Each one passes the `seccomp` filter. Do not add one to `trap::dispatch`.
