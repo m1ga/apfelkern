@@ -89,6 +89,7 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
+  uint32_t child_exits;           // Apfelkern: counts the children that ended (EVFILT_SIGNAL, SIGCHLD)
   char container[512];            // sandbox data container path, if containerized
   int32_t responsible;            // Apfelkern: pid of its responsible process (inherited), 0: itself
 };
@@ -399,8 +400,10 @@ void on_exit(int status) {
     shm::Hold h(g->lock);
     self().status = status;
     self().exited = true;  // its task slot may be reused; the entry waits for the reaper
-    if (Proc* parent = by_pid(self().ppid))
+    if (Proc* parent = by_pid(self().ppid)) {
       __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
+      __atomic_fetch_add(&parent->child_exits, 1, __ATOMIC_RELEASE);  // Apfelkern
+    }
   }
   shm::wake_all(&g->events);
   torch::on_process_exit();
@@ -595,6 +598,7 @@ bool poll_children() {
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       p.exited = true;
+      __atomic_fetch_add(&self().child_exits, 1, __ATOMIC_RELEASE);  // Apfelkern
       task = take_task(p);
     }
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
@@ -1295,6 +1299,9 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid) {
   }
   return -1;
 }
+
+// Apfelkern: how many children of this process ended so far.
+uint32_t child_exit_count() { return g ? __atomic_load_n(&self().child_exits, __ATOMIC_ACQUIRE) : 0; }
 
 bool take_child_exited() {
   return g && __atomic_exchange_n(&self().child_exited, 0, __ATOMIC_ACQ_REL) != 0;

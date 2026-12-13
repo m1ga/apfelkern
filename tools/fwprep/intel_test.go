@@ -188,7 +188,7 @@ func TestIntelRegistry(t *testing.T) {
 		}
 		if name, _ := n.props.get("BSD Name"); name != nil && len(n.chain) > 0 && n.chain[0] != "AppleAPFSContainer" {
 			media++
-			for _, k := range []string{"BSD Major", "BSD Minor", "BSD Unit", "Content", "Ejectable", "Leaf",
+			for _, k := range []string{"BSD Major", "BSD Minor", "BSD Unit", "Content", "Content Hint", "Ejectable", "Leaf",
 				"Preferred Block Size", "Removable", "Size", "Whole", "Writable"} {
 				if v, _ := n.props.get(k); v == nil {
 					t.Errorf("%v has no %s", name, k)

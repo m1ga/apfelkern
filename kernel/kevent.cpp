@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
+#include <sys/wait.h>  // Apfelkern: waitid for the SIGCHLD knotes
 
 #include "commpage.h"
 #include "darwin.h"
@@ -604,12 +605,29 @@ void* proc_main(void*) {
     // Children that were killed: looked for whenever something happens to a process and,
     // while there are children, once a second.
     bool children = proc::poll_children();
+    bool again = false;  // Apfelkern: a SIGCHLD knote waits for the host (see below)
     {
       KevHold h;
       for (int i = 0; i < g_knote_end; ++i)
         if (g_knotes[i].used && g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
+      // Apfelkern: the SIGCHLD knotes (see the registration).
+      uint32_t ended = proc::child_exit_count();
+      for (int i = 0; i < g_knote_end; ++i) {
+        Knote& k = g_knotes[i];
+        if (!k.used || k.kev.filter != EVFILT_SIGNAL || k.kev.ident != 20 || k.p_execs == ended) continue;
+        // A child counts itself before its host process ends. The guest answers the event
+        // with wait4 and WNOHANG, so the event waits until the host has the child to collect.
+        siginfo_t si{};
+        if (waitid(P_ALL, 0, &si, WEXITED | WNOHANG | WNOWAIT) == 0 && si.si_pid == 0) {
+          again = true;
+          continue;
+        }
+        k.fired += static_cast<int32_t>(ended - k.p_execs);
+        k.p_execs = ended;
+        activate(i);
+      }
     }
-    shm::wait(w, seq, children ? 1000000000ll : -1);
+    shm::wait(w, seq, again ? 10000000ll : children ? 1000000000ll : -1);
   }
   return nullptr;
 }
@@ -799,6 +817,16 @@ int apply(int kq, const Kev& c) {
         }
         break;
       }
+      // Apfelkern: EVFILT_SIGNAL for SIGCHLD (20). libdispatch waits for the end of a child
+      // this way, for example diskarbitrationd for its probe program. The knote counts the
+      // children that ended (p_execs holds the count that it saw last). The other signals
+      // still never fire.
+      case EVFILT_SIGNAL:
+        if (c.ident == 20) {
+          k.p_execs = proc::child_exit_count();
+          break;
+        }
+        [[fallthrough]];
       default:
         ILOG(kMissing, "kevent filter %d ident %llu: registered, never fires", c.filter,
              (unsigned long long)c.ident);
@@ -960,6 +988,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.active = more || k.activations != seen;
       break;
     }
+    case EVFILT_SIGNAL:  // Apfelkern: data is the number of signals since the last event
+      if (!k.fired) { k.active = false; return false; }
+      out->data = k.fired;
+      k.fired = 0;
+      k.active = false;
+      break;
     case EVFILT_PROC: {
       uint32_t notes = k.p_pending;
       k.p_pending = 0;

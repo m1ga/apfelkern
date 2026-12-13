@@ -3022,6 +3022,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
         if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
         memcpy(obytes.data(), &kRoles[idx], 2);
+      } else if (cls == "com_apple_filesystems_lifs") {
+        // Apfelkern: the driver of the file system modules (LiveFS). fskitd makes call 1 at
+        // its start and ends when the call fails. No module mounts a volume here, so each
+        // call succeeds with zeroes.
       } else if (cn.type == kHidFastPathClientType) {
         // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
         // event), none when the host's device motion is not on (a quarter of a second old).

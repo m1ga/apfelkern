@@ -171,6 +171,19 @@ func buildIntelRegistry(kernVersion string) *regNode {
 					{"IOUserClientClass", vStr("AppleGPUWranglerClient")},
 				},
 			})
+			// The driver of the file system modules (LiveFS). fskitd ends at its start when
+			// the registry does not have it, and diskarbitrationd then waits for fskitd with
+			// no time limit.
+			n.children = append(n.children, &regNode{
+				name: "com_apple_filesystems_lifs", class: "com_apple_filesystems_lifs",
+				chain:  []string{"com_apple_filesystems_lifs", "IOService", "IORegistryEntry", "OSObject"},
+				planes: 1, id: 0x1000000f5,
+				props: vDict{
+					{"IOClass", vStr("com_apple_filesystems_lifs")},
+					{"IOProviderClass", vStr("IOResources")},
+					{"IOUserClientClass", vStr("com_apple_filesystems_lifs_user_client")},
+				},
+			})
 		}
 	}
 	addVolumeGroup(reg)
@@ -217,6 +230,9 @@ func validUUID(id string) string {
 
 var longUUID = regexp.MustCompile(`^([0-9A-F]{4})([0-9A-F]{8})-0000(-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})$`)
 
+// apfsVolumeContent is the content type of an APFS volume.
+const apfsVolumeContent = "41504653-0000-11AA-AA11-00306543ECAC"
+
 // completeMedia gives each medium the properties that it lacks. BSD Unit is the number of
 // the disk, which is the number in the BSD name ("disk0s1s2" is of disk 0).
 func completeMedia(n *regNode, nextMinor *uint64) {
@@ -244,6 +260,15 @@ func completeMedia(n *regNode, nextMinor *uint64) {
 			if have, _ := n.props.get(d.k); have == nil {
 				n.props.set(d.k, d.v)
 			}
+		}
+		// The file system bundle of APFS matches a volume by its Content Hint. With no
+		// match, diskarbitrationd waits for an answer of FSKit, and no other disk gets its turn.
+		if have, _ := n.props.get("Content Hint"); have == nil {
+			hint := vStr("")
+			if c, _ := n.props.get("Content"); c == value(vStr(apfsVolumeContent)) {
+				hint = vStr(apfsVolumeContent)
+			}
+			n.props.set("Content Hint", hint)
 		}
 		if have, _ := n.props.get("BSD Minor"); have == nil {
 			n.props.set("BSD Minor", vNum(*nextMinor))
