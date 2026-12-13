@@ -42,7 +42,8 @@ int main(int argc, char** argv) {
       {QStringLiteral("test-setup"), QStringLiteral("Test: run the setup assistant with no user, with this folder for the system, and quit."), QStringLiteral("dir")},
       {QStringLiteral("test-setup-package"), QStringLiteral("Test: with --test-setup, use this installer package and download none."), QStringLiteral("file")},
       {QStringLiteral("grab-setup"), QStringLiteral("Test: save a picture of the second page of the setup assistant to this file and quit."), QStringLiteral("file")},
-      {QStringLiteral("test-focus-loss"), QStringLiteral("Test: press Option and A in the picture, then take the focus away from it.")},
+      {QStringLiteral("grab-delay"), QStringLiteral("Test: with --grab, wait this long after the first frame, so that the picture shows a later state."), QStringLiteral("ms")},
+      {QStringLiteral("test-focus-loss"), QStringLiteral("Test: press Tab and Shift-Tab in the picture, then Option and A, then take the focus away from it.")},
       {QStringLiteral("test-drop"), QStringLiteral("Test: one second after the start, copy this file into the system as a drop on the window does (repeat for more)."), QStringLiteral("file")},
       {QStringLiteral("grab-configuration"), QStringLiteral("Test: save a picture of the configuration dialog to this file and quit."), QStringLiteral("file")},
   });
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
     if (o.setup.session.isEmpty() && QFileInfo(path).isFile()) o.setup.session = QFileInfo(path).canonicalFilePath();
   o.extra = parser.values(QStringLiteral("kernel-arg"));
   o.grab = parser.value(QStringLiteral("grab"));
+  if (parser.isSet(QStringLiteral("grab-delay"))) o.grabDelay = qMax(0, parser.value(QStringLiteral("grab-delay")).toInt());
   o.fwprep = parser.value(QStringLiteral("fwprep"));
   if (o.fwprep.isEmpty()) {
     for (const QString& path : {bin.filePath(QStringLiteral("fwprep")), bin.filePath(QStringLiteral("../host/fwprep"))})

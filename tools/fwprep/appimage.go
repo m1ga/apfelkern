@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Apfelkern: an application from a disk image (.dmg) into the Applications folder of a root.
+// A .xip archive goes the same way (xip.go).
 //
 // The guest cannot attach a disk image: ikernel has no disk image driver and no mount of a
 // file system. So the host reads the image, and the application is a folder of the root
@@ -328,6 +329,7 @@ type hfsVolume struct {
 	children  map[uint32][]*hfsEntry
 	decmpfs   map[uint32][]byte    // the com.apple.decmpfs attribute of a file
 	inodes    map[uint32]*hfsEntry // the targets of hard links, by link reference
+	wrote     func(bytes int64)    // extract calls it for the bytes of a file that it writes, if set
 }
 
 type hfsOverflowKey struct {
@@ -798,7 +800,11 @@ func (v *hfsVolume) extract(e *hfsEntry, dest string) (files, size int64, err er
 		if err != nil {
 			return 0, 0, err
 		}
-		if _, err = io.Copy(out, r); err != nil {
+		var from io.Reader = r
+		if v.wrote != nil {
+			from = countReader{r, v.wrote} // a large file moves the count while it is written
+		}
+		if _, err = io.CopyBuffer(out, from, make([]byte, 1<<20)); err != nil {
 			out.Close()
 			return 0, 0, fmt.Errorf("%s: %w", e.name, err)
 		}
@@ -811,6 +817,65 @@ func (v *hfsVolume) extract(e *hfsEntry, dest string) (files, size int64, err er
 }
 
 // The command ------------------------------------------------------------------------------
+
+// percentOut writes "percent N" lines for the window, one for each new whole percent of
+// the work (shell/MainWindow.cpp reads them).
+type percentOut struct {
+	mu    sync.Mutex
+	total int64
+	done  int64
+	last  int64
+}
+
+func newPercentOut(total int64) *percentOut { return &percentOut{total: total, last: -1} }
+
+func (p *percentOut) add(n int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.done += n
+	if p.total <= 0 {
+		return
+	}
+	if now := min(100, p.done*100/p.total); now != p.last {
+		p.last = now
+		fmt.Printf("percent %d\n", now)
+	}
+}
+
+// countReader tells count how many bytes each read gave.
+type countReader struct {
+	r     io.Reader
+	count func(int64)
+}
+
+func (r countReader) Read(b []byte) (int, error) {
+	n, err := r.r.Read(b)
+	r.count(int64(n))
+	return n, err
+}
+
+// treeSize is the count of bytes that extract writes for the entry and all below it.
+func (v *hfsVolume) treeSize(e *hfsEntry) int64 {
+	if e.folder {
+		var sum int64
+		for _, c := range v.children[e.id] {
+			sum += v.treeSize(c)
+		}
+		return sum
+	}
+	if e.kind == "hlnkhfs+" {
+		if target, ok := v.inodes[e.special]; ok {
+			e = target
+		}
+	}
+	if head, ok := v.decmpfs[e.id]; ok && e.flags&0x20 != 0 && len(head) >= 16 {
+		return int64(binary.LittleEndian.Uint64(head[8:]))
+	}
+	if len(e.data) >= 8 {
+		return int64(binary.BigEndian.Uint64(e.data))
+	}
+	return 0
+}
 
 // appVolume is the volume of a disk image that holds applications.
 type appVolume struct {
@@ -900,6 +965,7 @@ func (av *appVolume) installApp(name, dir string) (files, size int64, err error)
 	if av.hfs != nil {
 		for _, e := range av.hfs.children[hfsRootFolder] {
 			if e.folder && e.name == name {
+				av.hfs.wrote = newPercentOut(av.hfs.treeSize(e)).add
 				files, size, err = av.hfs.extract(e, fresh)
 				break
 			}
@@ -963,6 +1029,25 @@ func appCmd(args []string) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
+	}
+	if isXar(f) { // a .xip archive (xip.go)
+		if !*list {
+			if _, err := os.Stat(filepath.Join(*root, "System", "Library")); err != nil {
+				return fmt.Errorf("%s is not a root: %w", *root, err)
+			}
+		}
+		apps, files, size, err := installXip(f, filepath.Join(*root, "Applications"), *list)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		for _, name := range apps {
+			if *list {
+				fmt.Println(name)
+			} else {
+				fmt.Printf("installed Applications/%s (%d files, %d MB in the archive)\n", name, files, size>>20)
+			}
+		}
+		return nil
 	}
 	av, err := openAppVolume(f, info.Size(), path)
 	if err != nil {

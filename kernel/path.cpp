@@ -160,6 +160,8 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
             const char* base) {
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
+  // Apfelkern: a null path is EFAULT, as XNU answers it. Xcode calls statfs64 with one.
+  if (!guest) return darwin::EFAULT_;
   size_t plen = strlen(guest);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;

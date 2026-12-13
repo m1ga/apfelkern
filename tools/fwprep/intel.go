@@ -788,6 +788,9 @@ func (in *installer) install(root string) error {
 	if err := installIntelRegistry(root); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
+	if err := applyStorageClasses(root); err != nil {
+		return err
+	}
 	// What the installer does on the Data volume of a new Mac, and iDroid's start to the
 	// desktop: the same as for the root from an IPSW.
 	step("data")
@@ -857,14 +860,17 @@ func intelCmd(args []string) error {
 	system := fl.String("system", "", "unpack the System volume into this directory")
 	only := fl.String("only", "", "with -system: only the paths with this prefix")
 	root := fl.String("root", "", "make a root for ikernel in this directory, which must not exist")
-	registry := fl.String("registry", "", "write the registry and the identity of this Intel root again")
+	registry := fl.String("registry", "", "write the registry, the identity and the storage classes of this Intel root again")
 	session := fl.String("session", "", "the session program (build/guest-session/apfelkern-session): with -root, or with -desktop")
 	desktop := fl.String("desktop", "", "install the session program in this Intel root")
 	cryptex := fl.String("cryptex", "", "unpack the files of a cryptex into this directory")
 	patch := fl.String("patch", "payloadv2/image_patches/cryptex-system-x86_64", "with -cryptex: the member that makes its image")
 	fl.Parse(args)
 	if *registry != "" && fl.NArg() == 0 {
-		return installIntelRegistry(*registry)
+		if err := installIntelRegistry(*registry); err != nil {
+			return err
+		}
+		return applyStorageClasses(*registry)
 	}
 	if *desktop != "" && fl.NArg() == 0 {
 		if *session == "" {

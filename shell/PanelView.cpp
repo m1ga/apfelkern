@@ -28,6 +28,7 @@ quint32 hidUsage(int key) {
     case Qt::Key_Escape: return 0x29;
     case Qt::Key_Backspace: return 0x2A;
     case Qt::Key_Tab: return 0x2B;
+    case Qt::Key_Backtab: return 0x2B;  // Tab with Shift, which Qt gives its own name
     case Qt::Key_Space: return 0x2C;
     case Qt::Key_Minus: return 0x2D;
     case Qt::Key_Equal: return 0x2E;
@@ -158,6 +159,11 @@ void PanelView::focusOutEvent(QFocusEvent* e) {
   keysDown_.clear();
   QWidget::focusOutEvent(e);
 }
+
+// Qt uses Tab and Shift-Tab to move the focus to the next widget, and a widget that agrees
+// never gets the key. The guest needs it: the shell completes a name with Tab. So the
+// picture keeps the focus, and Qt then gives the key to keyPressEvent.
+bool PanelView::focusNextPrevChild(bool) { return false; }
 
 void PanelView::keyPressEvent(QKeyEvent* e) { key(e, true); }
 void PanelView::keyReleaseEvent(QKeyEvent* e) { key(e, false); }

@@ -25,7 +25,11 @@ These parts of macOS work in the window:
 - The login keychain of the user
 - The network, with name resolution through the DNS servers of the host
 - Copy and paste of plain text between Linux and macOS
-- A configuration dialog for the root folder, the screen size and the refresh rate
+- Drag and drop install: drop a `.dmg` or a `.xip` on the window, and its application goes into Applications
+- Shared folders: a folder of Linux shows as "Shared" on the macOS Desktop
+- Google Chrome, installed from its disk image
+- A setup assistant that downloads macOS and makes the system
+- A configuration dialog for the root folder, the screen size, the refresh rate and the shared folder
 
 Sound, Spotlight search, `ping` and programs that draw with Metal do not work yet.
 

@@ -16,7 +16,7 @@
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //	fwprep cacheinfo FILE                                     Apfelkern: a shared cache's header
 //	fwprep intel -root DIR PKG                                Apfelkern: a root from the Intel installer package
-//	fwprep app -root DIR IMAGE.dmg                            Apfelkern: the applications of a disk image into the root
+//	fwprep app -root DIR IMAGE.dmg|ARCHIVE.xip                Apfelkern: the applications of a disk image or a .xip archive into the root
 //
 // Apfelkern: install and cache take -arch x86_64 for the x86_64 cache (x86_64.go).
 //

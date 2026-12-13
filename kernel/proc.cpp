@@ -915,6 +915,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
+  // Apfelkern: an exec in place forgets the work threads of the old image, as execve does.
+  // Without this, a request of the new image wakes an idle work thread of the old image, and
+  // that thread writes to its stack, which the exec unmapped. xpcproxy has such a thread
+  // after it asks xpcroleaccountd for the place of a service with a role account.
+  if (setexec) threads::reset_after_fork();
   exec_image(gpath, argv, envp);
 }
 

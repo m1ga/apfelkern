@@ -131,6 +131,29 @@ Chrome found these faults in the kernel:
 An uncaught Objective-C exception on a dispatch queue ends with signal 11 in `_Unwind_RaiseException` of libunwind, not with a clean abort. The unwind entry of `_dispatch_client_callout` in the cache has no usable personality pointer. The fault is a sign of the exception. Look for the cause of the exception in the frames above `objc_exception_throw`.
 `thread_info` on a thread port is not written. Chrome calls it and continues without it.
 
+## A large application: Xcode
+
+Xcode 26.6 starts in the guest and passes its license step. It then shows the page with the components to install.
+Xcode comes as a `.xip` archive. `fwprep app -root work/root-intel Xcode.xip` unpacks it on the host into `Applications` of the root.
+The user `darwin` has the password `darwin` and is a member of the group `admin`. `fwprep intel -session` adds the user to the group. Without the group, the password dialog of an installer refuses the password.
+
+The license step uses these programs, in this order:
+
+1. Xcode asks `authd` for the right `com.apple.dt.Xcode.LicenseAgreementXPCServiceRights`. `SecurityAgent` shows the password dialog.
+2. Xcode sends the result to the XPC service `com.apple.dt.Xcode.LicenseAgreementXPCService`. The service is in `DVTSystemPrerequisitesUI.framework` of Xcode and runs as `root` (the key `_RoleAccount` of its `Info.plist`).
+3. `launchd` starts `xpcproxy` for the service. `xpcproxy` asks `xpcroleaccountd` for a safe copy of the service.
+4. `xpcroleaccountd` copies the service into `/private/var/db/com.apple.xpc.roleaccountd.staging/exec` and answers with the path.
+5. `xpcproxy` starts the copy. The service writes `/Library/Preferences/com.apple.dt.Xcode.plist`.
+
+To see why an XPC service does not start, ask `launchd` in the guest: `launchctl print pid/$(pgrep -x Xcode)/SERVICE`. The line `last exit code` gave `78: EX_CONFIG` here, which is the exit status of `xpcproxy`.
+A password dialog that stays on the screen with gray fields after "OK" does not mean that the password is wrong. The authorization was complete, and the step after it did not answer.
+
+Xcode found these faults in the kernel:
+
+- The kernel did not know the storage class of a folder. `xpcroleaccountd` uses its staging folder only with the class `RoleAccountStaging` (`rootless_check_trusted_class` of libsystem_sandbox), and it answered `xpcproxy` with error 1. `fwprep intel` now writes the classes of `rootless.conf`, and `kernel/arch/x86_64/rootless.cpp` answers the question.
+- An exec in place (`posix_spawn` with `POSIX_SPAWN_SETEXEC`) kept the idle work threads of the old program. `xpcproxy` has one after its question to `xpcroleaccountd`. The first request of the new program woke that thread, and it wrote to its stack, which the exec unmapped. The log showed `host fault signal 11` with `park_worker` in the host frames.
+- A path call with a null path stopped the kernel process in `strlen`. Xcode calls `statfs64` with a null path. The answer is `EFAULT` now.
+
 ## Known state of the picture
 
 The picture shows the menu bar of the Finder, the Sonoma wallpaper, the desktop with the icon of the disk, the Dock with the icons of its applications and the Trash, and the pointer.

@@ -46,6 +46,7 @@
 #include "gen/trap_names.inc"
 #ifdef __x86_64__
 #include "fsevents.h"  // Apfelkern
+#include "rootless.h"  // Apfelkern
 #endif
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -1849,6 +1850,15 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         memcpy(args, gp<uint8_t>(a[2]), sizeof args);
         if (!vm::range_in_guest(args[0], 8)) return Sys::fail(d::EFAULT_);
         uint64_t result = !args[2] && proc::sandboxed(static_cast<int32_t>(args[1]));
+        // Apfelkern: the storage class question of libsystem_sandbox (arch/x86_64/rootless.cpp).
+        // Its words are {result*, 1, "file-write-data", filter type, path or fd, 0x20000005, 0,
+        // class name}, and "denied" means that the file has the class.
+        uint64_t q[8];
+        if (args[2] && vm::range_in_guest(a[2], sizeof q)) {
+          memcpy(q, gp<uint8_t>(a[2]), sizeof q);
+          if (q[5] == 0x20000005 && q[7] && !strcmp(gstr(args[2]), "file-write-data"))
+            result = apfelkern::has_storage_class(q[3], q[4], gstr(q[7]));
+        }
         memcpy(gp<uint8_t>(args[0]), &result, 8);
         return Sys::ok();
       }

@@ -56,7 +56,7 @@ Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue 
 | `PLAN.md` | The phases, the copy table for each `ikernel` file, the differences between arm64 and x86_64, the risks |
 | `kernel/CMakeLists.txt` | The kernel side, its own CMake project, built with the Android NDK for x86_64 |
 | `kernel/*.cpp`, `kernel/gen/` | The `ikernel` sources of iDroid `bb5e85d`, with x86_64 code under `#ifdef __x86_64__`. The kernel parts of seven later iDroid commits are merged: `1400566`, `5775efd`, `fd20e02`, `8b401b2`, `bc3d328`, `72e9bf4` and `3ec4ae0`. |
-| `kernel/arch/x86_64/` | Processor code: `start.c` (ELF entry point of every kernel-side program), `entry.S`, `trap.cpp`, `regs.h`, `commpage.cpp`. Also `hostnet.cpp`, which writes the network of the host to a file of the root. `hosttime.cpp` points the two time zone links of the root at the zone of the host. |
+| `kernel/arch/x86_64/` | Processor code: `start.c` (ELF entry point of every kernel-side program), `entry.S`, `trap.cpp`, `regs.h`, `commpage.cpp`. Also `hostnet.cpp`, which writes the network of the host to a file of the root. `hosttime.cpp` points the two time zone links of the root at the zone of the host. `rootless.cpp` tells a daemon the storage class of a protected folder. |
 | `guest/session/` | `apfelkern-session`: Apfelkern code that runs inside macOS. `session.c` opens the graphical session of the user in the place of `loginwindow`. `clipboard.c` is the guest side of the shared clipboard, which the program runs in a second process. `network.c` gives `configd` the address and the DNS servers of the host. |
 | `tests/guest/` | Static x86_64 test programs in assembly. Exit status 0 means pass. |
 | `kernel/stub/` | `ikernel-stub`, built with the host compiler |
@@ -64,7 +64,7 @@ Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue 
 | `link/panel_link.h` | The message numbers of the panel link, plain C, for both sides |
 | `scripts/dev/` | Debug tools for a running boot: picture, input, named stacks, code of a cache image |
 | `docs/desktop-debugging.md` | The debug methods and the findings of the desktop work |
-| `tools/fwprep/` | The firmware tool (Go, cgo for LZFSE). Apfelkern files: `x86_64.go` (x86_64 cache, Rosetta cryptex), `intel.go`, `intel_cryptex.go`, `intel_registry.go`, `intel_session.go` and `intel_hardware.go` (the Intel installer package, its cryptex, the registry of the Intel Mac, the install step of the session program with the desktop defaults, and the parts for missing hardware that it disables), and their tests. `appimage.go` reads a disk image with compressed chunks and its HFS+ or APFS volume, and installs the applications of it (`fwprep app`). |
+| `tools/fwprep/` | The firmware tool (Go, cgo for LZFSE). Apfelkern files: `x86_64.go` (x86_64 cache, Rosetta cryptex), `intel.go`, `intel_cryptex.go`, `intel_registry.go`, `intel_session.go`, `intel_hardware.go` and `intel_rootless.go` (the Intel installer package, its cryptex, the registry of the Intel Mac, the install step of the session program with the desktop defaults, the parts for missing hardware that it disables, and the storage classes of the protected folders), and their tests. `appimage.go` reads a disk image with compressed chunks and its HFS+ or APFS volume, and installs the applications of it (`fwprep app`). `xip.go` does the same for a `.xip` archive (xar, pbzx, cpio), the form of Xcode. |
 | `spikes/p0probe.c` | The host probe: trap, `gs` base, address space, threads, `fork` |
 | `scripts/` | Build and test scripts, the firmware download, `macho-archs.py`, `mkmacho.py` |
 | `work/`, `build/` | Firmware and build outputs. Git ignores both. |
@@ -96,8 +96,8 @@ build/host/fwprep extract IMAGE DIR PATH                 # unpack PATH of an ima
 build/host/fwprep cacheinfo FILE                         # header facts of a shared cache
 build/host/fwprep intel -root work/root-intel work/intel/InstallAssistant.pkg   # the Intel root of macOS 26 (26 GB, 3 minutes)
 scripts/test-root.sh work/root-intel   # the same checks on the Intel root
-build/host/fwprep intel -registry work/root-intel   # write the registry and the identity of the Intel root again
-build/host/fwprep app -root work/root-intel IMAGE.dmg   # put the applications of a disk image into Applications of the root (-ls: only list them)
+build/host/fwprep intel -registry work/root-intel   # write the registry, the identity and the storage classes of the Intel root again
+build/host/fwprep app -root work/root-intel IMAGE.dmg   # put the applications of a disk image or of a .xip archive into Applications of the root (-ls: only list them)
 scripts/build-session.sh          # guest/session -> build/guest-session/apfelkern-session (clang, ld64.lld, python3, no SDK)
 scripts/boot.sh --log trap --only loginwindow   # then: grep -a 'apfelkern-session:' work/boot/boot.log (display, spaces, windows)
 scripts/sign-entitlements.py PROGRAM ENTITLEMENTS.plist   # ad hoc signature with entitlements (build-session.sh runs it)
@@ -136,6 +136,8 @@ The `seccomp` filter depends on this fact: it traps a system call by the address
 - Pages are 4 KiB on both sides. `ikernel` on arm64 uses 16 KiB guest pages (`vm::kPage`).
 - The memory manager. `vm::in_guest` accepts the low range (4 GiB to 96 GiB), the high range, and the range of the nano allocator of libmalloc at `0x600000000000` (32 GiB). The page bitmap of `vm.cpp` covers the low range only, so `vm::mark` ignores the high range.
 - The shared folder. `ikernel --share HOSTDIR GUESTPATH` makes one folder of the host a folder of the guest. `path::resolve` maps the guest path to the host folder, and `path::to_guest` maps a host path back. Use `path::to_guest` and not a comparison with `path::root()`, because a file of the shared folder is not under the root. Its files belong to the user 501.
+- Storage classes. macOS protects some folders, and each has a storage class (a name for the programs that can write to it). `fwprep intel` reads the classes from `System/Library/Sandbox/rootless.conf` of the root and writes each one into the attribute `user.com.apple.rootless` of the host folder. `rootless.cpp` answers the question of a daemon from that attribute. `xpcroleaccountd` needs the class `RoleAccountStaging`, or no XPC service with a role account starts. Run `fwprep intel -registry` on a root that an older `fwprep` made.
+- Exec in place. `xpcproxy` starts each XPC service with `posix_spawn` and the flag `POSIX_SPAWN_SETEXEC`. `proc.cpp` forgets the work threads of the old program there, as `execve` does. The other threads of the old program are not stopped.
 - Static programs. `proc.cpp` starts a program with `LC_UNIXTHREAD` at its own entry point, with no dyld and no shared cache. iDroid has no such path.
 - The time of day. `commpage.cpp` writes one time stamp for `gettimeofday` when a process starts, and the stamp has no end. The guest computes the time from it with no system call. A step of the host clock does not reach a process that runs.
 - The time base. `mach_absolute_time` counts nanoseconds on x86_64 (`commpage.h`, timebase 1/1). libsystem computes it from the time stamp counter and the commpage. `commpage.cpp` measures the counter rate once at start, and `commpage::absolute_time` uses the same formula.

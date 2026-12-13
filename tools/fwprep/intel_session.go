@@ -95,6 +95,9 @@ func installIntelSession(root, program string) error {
 	if err := seedFinderNewWindowTarget(root); err != nil {
 		return err
 	}
+	if err := makeSessionUserAdmin(root); err != nil {
+		return err
+	}
 	if err := seedStillWallpaper(root); err != nil {
 		return err
 	}
@@ -250,4 +253,55 @@ func seedFinderNewWindowTarget(root string) error {
 		return err
 	}
 	return os.Chmod(path, 0o600)
+}
+
+// makeSessionUserAdmin puts the user of the session into the group admin, as the setup of
+// macOS does with the first user of a Mac. Without it, a dialog that asks for the name and
+// the password of an administrator refuses the user (Xcode shows one for its components).
+// The group record of the local directory lists its members twice: by name and by the
+// generated ID of the user record.
+func makeSessionUserAdmin(root string) error {
+	node := filepath.Join(root, "private/var/db/dslocal/nodes/Default")
+	userPath, groupPath := filepath.Join(node, "users", intelSessionUser+".plist"), filepath.Join(node, "groups/admin.plist")
+	var user, group map[string]any
+	for path, into := range map[string]*map[string]any{userPath: &user, groupPath: &group} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if _, err := plist.Unmarshal(raw, into); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	add := func(key, value string) bool {
+		list, _ := group[key].([]any)
+		for _, v := range list {
+			if v == value {
+				return false
+			}
+		}
+		group[key] = append(list, value)
+		return true
+	}
+	changed := add("users", intelSessionUser)
+	if ids, _ := user["generateduid"].([]any); len(ids) > 0 {
+		if id, _ := ids[0].(string); id != "" && add("groupmembers", id) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	info, err := os.Stat(groupPath)
+	if err != nil {
+		return err
+	}
+	raw, err := plist.Marshal(group, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(groupPath, raw); err != nil {
+		return err
+	}
+	return os.Chmod(groupPath, info.Mode().Perm())
 }

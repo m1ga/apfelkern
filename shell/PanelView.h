@@ -39,6 +39,7 @@ class PanelView : public QWidget {
   void keyPressEvent(QKeyEvent*) override;
   void keyReleaseEvent(QKeyEvent*) override;
   void focusOutEvent(QFocusEvent*) override;
+  bool focusNextPrevChild(bool next) override;
 
  private:
   QRectF pictureRect() const;

@@ -15,6 +15,7 @@ class PanelLink;
 class PanelView;
 class QAction;
 class QLabel;
+class QProgressBar;
 class QListWidget;
 class QPlainTextEdit;
 
@@ -38,6 +39,7 @@ struct Options {
   quint16 port = 27042;                        // --panel-port
   QStringList extra;                           // more ikernel options, before the program
   QString grab;                                // test: save the first frame here and quit
+  int grabDelay = 200;                         // test: the time in ms between the first frame and the picture
   SetupSource setup;                           // what the setup assistant works with
   QString fwprep;                              // the firmware tool, which installs a dropped disk image
 };
@@ -56,7 +58,7 @@ class MainWindow : public QMainWindow {
   void dropFiles(const QStringList& paths);
   void copyToDesktop(const QStringList& paths);
   void installImage(const QString& image);  // the applications of a disk image into the system
-  void testFocusLoss();  // a test: Option and A go down, then the picture loses the focus
+  void testFocusLoss();  // a test: Tab and Shift-Tab, then Option and A go down and the picture loses the focus
 
  private:
   void apply(const struct Configuration& configuration);
@@ -74,6 +76,9 @@ class MainWindow : public QMainWindow {
   PanelView* view_;
   QPlainTextEdit* log_;
   QLabel* state_;
+  QLabel* installText_;        // the status bar while an application is installed
+  QProgressBar* installBar_;
+  int installs_ = 0;           // the installs that run
   QListWidget* processes_;
   QTimer* poll_;
   QAction* start_;

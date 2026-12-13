@@ -3,9 +3,11 @@
 #include "MainWindow.h"
 
 #include <filesystem>
+#include <memory>
 #include <system_error>
 
 #include <QApplication>
+#include <QProgressBar>
 #include <QFocusEvent>
 #include <QKeyEvent>
 #include <QDockWidget>
@@ -76,6 +78,14 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   bar->addSeparator();
   bar->addAction(QIcon::fromTheme(QStringLiteral("configure")), tr("Configuration…"), this, &MainWindow::configure);
   bar->addAction(QIcon::fromTheme(QStringLiteral("system-software-install")), tr("Set up a system…"), this, [this] { setup(); });
+  installText_ = new QLabel(this);
+  installBar_ = new QProgressBar(this);
+  installBar_->setMaximumWidth(220);
+  installBar_->setMaximumHeight(16);
+  statusBar()->addWidget(installText_);
+  statusBar()->addWidget(installBar_);
+  installText_->hide();
+  installBar_->hide();
   state_ = new QLabel(this);
   statusBar()->addPermanentWidget(state_);
 
@@ -127,7 +137,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     view_->setFrame(image);
     if (++frames_ == 1 && !options_.grab.isEmpty()) {
       // Test mode: one more turn of the event loop so the frame is painted, then save.
-      QTimer::singleShot(200, this, [this] {
+      QTimer::singleShot(options_.grabDelay, this, [this] {
         grab().save(options_.grab);
         close();
       });
@@ -140,7 +150,16 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   view_->setFocus();
 }
 
-MainWindow::~MainWindow() { stopKernel(); }
+MainWindow::~MainWindow() {
+  // An install that runs ends here. Its signals must not reach a window that is gone.
+  for (QProcess* tool : findChildren<QProcess*>()) {
+    if (tool == &process_) continue;
+    tool->disconnect(this);
+    tool->kill();
+    tool->waitForFinished(3000);
+  }
+  stopKernel();
+}
 
 void MainWindow::log(const QString& line) { log_->appendPlainText(line); }
 
@@ -238,6 +257,12 @@ int copyTree(const QString& from, const QString& to) {
 }  // namespace
 
 void MainWindow::testFocusLoss() {
+  // Tab first, then Shift-Tab: both must reach the guest as the Tab key.
+  for (const auto& [key, modifiers] : {std::pair{Qt::Key_Tab, Qt::NoModifier}, std::pair{Qt::Key_Backtab, Qt::ShiftModifier}}) {
+    QKeyEvent down(QEvent::KeyPress, key, modifiers), up(QEvent::KeyRelease, key, modifiers);
+    QApplication::sendEvent(view_, &down);
+    QApplication::sendEvent(view_, &up);
+  }
   QKeyEvent alt(QEvent::KeyPress, Qt::Key_Alt, Qt::AltModifier);
   QKeyEvent a(QEvent::KeyPress, Qt::Key_A, Qt::AltModifier, QStringLiteral("a"));
   QApplication::sendEvent(view_, &alt);
@@ -246,7 +271,7 @@ void MainWindow::testFocusLoss() {
   QApplication::sendEvent(view_, &out);
 }
 
-// A disk image (.dmg) holds an application to install. The system cannot attach an image,
+// A disk image (.dmg) or a .xip archive holds an application to install. The system cannot attach an image,
 // so the firmware tool reads it on the host and puts each application of it into the
 // Applications folder of the system (tools/fwprep/appimage.go). If that fails, the image
 // goes to the Desktop as any other file.
@@ -258,24 +283,56 @@ void MainWindow::installImage(const QString& image) {
     return;
   }
   log(tr("shell: installing the applications of %1").arg(name));
+  // The status bar shows the install until it is done. The bar moves from side to side
+  // until fwprep states a first value ("percent N").
+  ++installs_;
+  installText_->setText(tr("Installing %1…").arg(name));
+  installBar_->setRange(0, 0);
+  installText_->show();
+  installBar_->show();
+  auto ended = [this] {
+    if (--installs_ > 0) return;
+    installText_->hide();
+    installBar_->hide();
+  };
   auto* tool = new QProcess(this);
-  connect(tool, &QProcess::finished, this, [this, tool, image, name](int status, QProcess::ExitStatus how) {
-    const QStringList lines = QString::fromLocal8Bit(tool->readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+  // What fwprep wrote, without its "percent N" lines. They move the bar.
+  auto results = std::make_shared<QStringList>();
+  auto read = [this, tool, results, name] {
+    while (tool->canReadLine()) {
+      const QString line = QString::fromLocal8Bit(tool->readLine()).trimmed();
+      if (line.startsWith(QStringLiteral("percent "))) {
+        installText_->setText(tr("Installing %1…").arg(name));
+        installBar_->setRange(0, 100);
+        installBar_->setValue(line.mid(8).toInt());
+      } else if (!line.isEmpty()) {
+        results->append(line);
+      }
+    }
+  };
+  connect(tool, &QProcess::readyReadStandardOutput, this, read);
+  connect(tool, &QProcess::finished, this, [this, tool, image, name, read, results, ended](int status, QProcess::ExitStatus how) {
+    read();
     const QString errors = QString::fromLocal8Bit(tool->readAllStandardError()).trimmed();
     tool->deleteLater();
+    ended();
     if (how == QProcess::NormalExit && status == 0) {
-      for (const QString& line : lines) log(QStringLiteral("shell: ") + line);
+      for (const QString& line : *results) log(QStringLiteral("shell: ") + line);
+      statusBar()->showMessage(tr("%1 is installed").arg(name), 8000);
       return;
     }
+    statusBar()->showMessage(tr("%1 is not installed").arg(name), 8000);
     log(tr("shell: %1 is not installed: %2").arg(name, errors.isEmpty() ? tr("fwprep failed") : errors));
     copyToDesktop({image});
   });
-  connect(tool, &QProcess::errorOccurred, this, [this, tool, image, name](QProcess::ProcessError error) {
+  connect(tool, &QProcess::errorOccurred, this, [this, tool, image, name, ended](QProcess::ProcessError error) {
     if (error != QProcess::FailedToStart) return;
     tool->deleteLater();
+    ended();
     log(tr("shell: cannot start %1, so %2 goes to the Desktop").arg(options_.fwprep, name));
     copyToDesktop({image});
   });
+  tool->setReadChannel(QProcess::StandardOutput);
   tool->start(options_.fwprep, {QStringLiteral("app"), QStringLiteral("-root"), options_.root, image});
 }
 
@@ -286,7 +343,8 @@ void MainWindow::dropFiles(const QStringList& paths) {
   }
   QStringList files;
   for (const QString& path : paths) {
-    if (path.endsWith(QStringLiteral(".dmg"), Qt::CaseInsensitive) && QFileInfo(path).isFile()) installImage(path);
+    const bool image = path.endsWith(QStringLiteral(".dmg"), Qt::CaseInsensitive) || path.endsWith(QStringLiteral(".xip"), Qt::CaseInsensitive);
+    if (image && QFileInfo(path).isFile()) installImage(path);
     else files.append(path);
   }
   if (!files.isEmpty()) copyToDesktop(files);
