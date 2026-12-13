@@ -14,6 +14,7 @@ struct Configuration {
   QStringList log;     // the log categories of ikernel (--log)
   QString only;        // the guest programs that the trace covers (--only); empty: all
   bool clipboard = true;  // share the text of the clipboard with the guest
+  QString share;       // a folder of the host that the guest has on its Desktop; empty: none
 
   static Configuration load();
   void save() const;

@@ -134,9 +134,8 @@ int fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return d::EBADF_;
   host_path[n] = 0;
-  size_t rl = strlen(path::root());
-  if (strncmp(host_path, path::root(), rl) == 0) strcpy(out, host_path[rl] ? host_path + rl : "/");
-  else strcpy(out, host_path);
+  // Apfelkern: path::to_guest, which knows the shared folder too.
+  if (!path::to_guest(host_path, out)) strcpy(out, host_path);
   return 0;
 }
 
@@ -830,6 +829,8 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
 }
 
 int32_t volume_dev(const char* host_path) {
+  // Apfelkern: the shared folder is a part of the volume that it is in.
+  if (char guest[path::kMax]; path::in_share(host_path) && path::to_guest(host_path, guest)) return mount_of(guest).fsid;
   size_t rl = strlen(path::root());
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl]))
@@ -913,6 +914,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (path::is_share_top(hp)) { *out = Sys::fail(d::EBUSY_); return true; }  // Apfelkern: as a mount point
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
       return true;
@@ -920,7 +922,10 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      bool rmd = isat && (a[2] & d::AT_REMOVEDIR_);
+      if (path::is_share_top(hp)) { *out = Sys::fail(d::EBUSY_); return true; }  // Apfelkern: as a mount point
+      // Apfelkern: AT_REMOVEDIR_DATALESS (0x100, XNU bsd/sys/fcntl.h) removes a folder too, with
+      // no download of its contents first. rm of macOS 26 uses it, so `rm -r` failed on each folder.
+      bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | 0x100));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmd ? rmdir(hp) : path::unlink_file(hp));
       return true;
@@ -930,6 +935,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      // Apfelkern: the shared folder stays where it is, as a mount point does. A rename would
+      // move the folder of the host into the root (into the Trash, for example).
+      if (path::is_share_top(hp) || path::is_share_top(hp2)) { *out = Sys::fail(d::EBUSY_); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);

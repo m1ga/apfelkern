@@ -51,7 +51,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... "
-          "[--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--scratch DIR] [--share HOSTDIR GUESTPATH] [--battery-socket PATH] [--torch-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -93,6 +93,7 @@ int main(int argc, char** argv) {
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
   const char* scratch = nullptr;
+  const char *share_host = nullptr, *share_guest = nullptr;  // Apfelkern
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   int first_pid = -1;
@@ -159,6 +160,8 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    // Apfelkern: --share HOSTDIR GUESTPATH, the shared folder (path.h).
+    else if (!strcmp(argv[i], "--share") && i + 2 < argc) { share_host = argv[i + 1]; share_guest = argv[i + 2]; i += 2; }
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
   }
@@ -182,6 +185,7 @@ int main(int argc, char** argv) {
 #endif
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
+  if (share_host) path::set_share(share_host, share_guest);  // Apfelkern: without it the boot goes on
 #ifdef __x86_64__
   apfelkern::write_host_network(root);  // Apfelkern: for the session program (arch/x86_64/hostnet.cpp)
   apfelkern::set_host_time_zone(root);  // Apfelkern: the zone links of the root (arch/x86_64/hosttime.cpp)

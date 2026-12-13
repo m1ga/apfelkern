@@ -34,6 +34,7 @@ int main(int argc, char** argv) {
       {QStringLiteral("kernel-arg"), QStringLiteral("One more ikernel argument (repeat for more)."), QStringLiteral("arg")},
       {QStringLiteral("no-start"), QStringLiteral("Do not start the kernel when the window opens.")},
       {QStringLiteral("grab"), QStringLiteral("Test: save the window with its first frame to this file and quit."), QStringLiteral("file")},
+      {QStringLiteral("share"), QStringLiteral("A folder of this computer that the system shows as \"Shared\" on its Desktop, for this run."), QStringLiteral("dir")},
       {QStringLiteral("fwprep"), QStringLiteral("The firmware tool, which installs a dropped disk image. Default: fwprep beside this program, in build/host, or in the PATH."), QStringLiteral("path")},
       {QStringLiteral("test-focus-loss"), QStringLiteral("Test: press Option and A in the picture, then take the focus away from it.")},
       {QStringLiteral("test-drop"), QStringLiteral("Test: one second after the start, copy this file into the system as a drop on the window does (repeat for more)."), QStringLiteral("file")},
@@ -67,6 +68,7 @@ int main(int argc, char** argv) {
   o.log = stored.log;
   o.only = stored.only;
   o.clipboard = stored.clipboard;
+  o.share = parser.isSet(QStringLiteral("share")) ? parser.value(QStringLiteral("share")) : stored.share;
   if (parser.isSet(QStringLiteral("port"))) o.port = parser.value(QStringLiteral("port")).toUShort();
   o.extra = parser.values(QStringLiteral("kernel-arg"));
   o.grab = parser.value(QStringLiteral("grab"));

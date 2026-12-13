@@ -163,6 +163,20 @@ void MainWindow::startKernel() {
   if (options_.refresh > 0) args << QStringLiteral("--refresh") << QString::number(options_.refresh);
   if (!options_.log.isEmpty()) args << QStringLiteral("--log") << options_.log.join(QLatin1Char(','));
   if (!options_.only.isEmpty()) args << QStringLiteral("--only") << options_.only;
+  // The shared folder: the kernel shows the folder of the host at this place of the guest
+  // (kernel/path.h). The place is on the Desktop of the user that fwprep makes.
+  if (!options_.root.isEmpty()) {
+    const QString place = QStringLiteral("/Users/darwin/Desktop/Shared");
+    if (!options_.share.isEmpty() && QFileInfo(options_.share).isDir()) {
+      args << QStringLiteral("--share") << options_.share << place;
+    } else {
+      if (!options_.share.isEmpty())
+        log(tr("shell: the shared folder %1 does not exist, so the system starts without it").arg(options_.share));
+      // The kernel made an empty folder at the place for an earlier run. Without a shared
+      // folder it goes. rmdir leaves a folder that has files.
+      QDir().rmdir(options_.root + place);
+    }
+  }
   args << options_.extra << options_.program;
   frames_ = 0;
   kernelLog_.close();
@@ -183,6 +197,7 @@ void MainWindow::apply(const Configuration& c) {
   options_.log = c.log;
   options_.only = c.only;
   options_.clipboard = c.clipboard;
+  options_.share = c.share;
 }
 
 namespace {

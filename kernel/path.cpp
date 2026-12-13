@@ -43,8 +43,22 @@ void pop(char* p, size_t* len) {
   p[*len] = 0;
 }
 
+// Apfelkern: the shared folder (path.h). Both paths have no slash at their end.
+char g_share_host[kMax], g_share_guest[kMax];
+size_t g_share_host_len, g_share_guest_len;
+
+bool under(const char* p, const char* top, size_t top_len) {
+  return top_len && strncmp(p, top, top_len) == 0 && (p[top_len] == 0 || p[top_len] == '/');
+}
+
 bool to_host(const char* guest, char* host) {
   size_t n = strlen(guest);
+  if (under(guest, g_share_guest, g_share_guest_len)) {  // Apfelkern
+    if (g_share_host_len + n - g_share_guest_len + 1 > kMax) return false;
+    memcpy(host, g_share_host, g_share_host_len);
+    memcpy(host + g_share_host_len, guest + g_share_guest_len, n - g_share_guest_len + 1);
+    return true;
+  }
   if (g_root_len + n + 1 > kMax) return false;
   memcpy(host, g_root, g_root_len);
   memcpy(host + g_root_len, guest, n + 1);
@@ -66,6 +80,63 @@ void set_root(const char* r_in) {
 
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
+
+// Apfelkern: the shared folder.
+bool set_share(const char* host_dir, const char* guest) {
+  char host[kMax], at[kMax], in_root[kMax];
+  struct stat st;
+  if (!realpath(host_dir, host) || stat(host, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    fprintf(stderr, "ikernel: the shared folder %s is not a folder of the host\n", host_dir);
+    return false;
+  }
+  const size_t host_len = strlen(host);
+  if (host_len <= 1 || under(host, g_root, g_root_len) || under(g_root, host, host_len)) {
+    fprintf(stderr, "ikernel: the shared folder %s must not hold the root and must not be in it\n", host);
+    return false;
+  }
+  // The place in the guest, with the links of its path resolved: resolve compares with it.
+  if (guest[0] != '/' || resolve(guest, false, in_root, at) != 0 || strlen(at) <= 1) {
+    fprintf(stderr, "ikernel: %s is not a place for the shared folder\n", guest);
+    return false;
+  }
+  // A folder of the root at the same place, so that the folder above lists the name.
+  if (mkdir(in_root, 0755) != 0 && errno != EEXIST) {
+    fprintf(stderr, "ikernel: cannot make %s for the shared folder: %s\n", in_root, strerror(errno));
+    return false;
+  }
+  if (lstat(in_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    fprintf(stderr, "ikernel: %s is in the way of the shared folder\n", in_root);
+    return false;
+  }
+  g_share_host_len = host_len;
+  memcpy(g_share_host, host, host_len + 1);
+  g_share_guest_len = strlen(at);
+  memcpy(g_share_guest, at, g_share_guest_len + 1);
+  return true;
+}
+
+bool in_share(const char* host) { return host && under(host, g_share_host, g_share_host_len); }
+bool is_share_top(const char* host) { return in_share(host) && host[g_share_host_len] == 0; }
+const char* share_host() { return g_share_host; }
+
+bool to_guest(const char* host, char* out) {
+  const char* rest;
+  size_t top = 0;
+  if (in_share(host)) {
+    rest = host + g_share_host_len;
+    top = g_share_guest_len;
+    memcpy(out, g_share_guest, top);
+  } else if (under(host, g_root, g_root_len)) {
+    rest = host + g_root_len;
+  } else {
+    return false;
+  }
+  const size_t n = strlen(rest);
+  if (top + n + 2 > kMax) return false;
+  memcpy(out + top, rest, n + 1);
+  if (top + n == 0) strcpy(out, "/");
+  return true;
+}
 
 void set_shm_parent(const char* dir) {
   char abs[kMax];

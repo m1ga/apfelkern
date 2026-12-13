@@ -100,6 +100,7 @@ scripts/boot.sh --log trap --only loginwindow   # then: grep -a 'apfelkern-sessi
 scripts/sign-entitlements.py PROGRAM ENTITLEMENTS.plist   # ad hoc signature with entitlements (build-session.sh runs it)
 build/host/fwprep intel -session build/guest-session/apfelkern-session -desktop work/root-intel   # make it the loginwindow job
 scripts/boot.sh --log missing     # boot launchd of work/root-intel, log in work/boot/boot.log
+build/bin/apfelkern --share DIR     # for one run: show this folder of the host as "Shared" on the Desktop of the guest
 build/bin/apfelkern --kernel-arg --log --kernel-arg missing   # the same boot in the window: screen, log, guest processes
 scripts/sym.py 0x7ff8053987e7     # name a guest address of the shared cache of work/root-intel
 scripts/boot.sh ps                # the guest processes that run
@@ -131,6 +132,7 @@ The `seccomp` filter depends on this fact: it traps a system call by the address
 - The thread pointer. macOS code reads thread data through `gs`. Linux and bionic use `fs`. Set the `gs` base with `arch_prctl(ARCH_SET_GS)` or `wrgsbase`. `fork` and new threads keep the filter. A forked child also keeps the `gs` base.
 - Pages are 4 KiB on both sides. `ikernel` on arm64 uses 16 KiB guest pages (`vm::kPage`).
 - The memory manager. `vm::in_guest` accepts the low range (4 GiB to 96 GiB), the high range, and the range of the nano allocator of libmalloc at `0x600000000000` (32 GiB). The page bitmap of `vm.cpp` covers the low range only, so `vm::mark` ignores the high range.
+- The shared folder. `ikernel --share HOSTDIR GUESTPATH` makes one folder of the host a folder of the guest. `path::resolve` maps the guest path to the host folder, and `path::to_guest` maps a host path back. Use `path::to_guest` and not a comparison with `path::root()`, because a file of the shared folder is not under the root. Its files belong to the user 501.
 - Static programs. `proc.cpp` starts a program with `LC_UNIXTHREAD` at its own entry point, with no dyld and no shared cache. iDroid has no such path.
 - The time of day. `commpage.cpp` writes one time stamp for `gettimeofday` when a process starts, and the stamp has no end. The guest computes the time from it with no system call. A step of the host clock does not reach a process that runs.
 - The time base. `mach_absolute_time` counts nanoseconds on x86_64 (`commpage.h`, timebase 1/1). libsystem computes it from the time stamp counter and the commpage. `commpage.cpp` measures the counter rate once at start, and `commpage::absolute_time` uses the same formula.

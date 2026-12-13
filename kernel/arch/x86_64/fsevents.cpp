@@ -12,8 +12,8 @@
 // watches folders of the root with inotify and writes one record for each change. That
 // covers a change by a guest program and a change from the host (a file that the window
 // copies into the guest). The folders are the home folders under /Users without their
-// Library folders, and the top of /Applications, /Volumes and /private/tmp. A change in
-// another place gives no record.
+// Library folders, the top of /Applications, /Volumes and /private/tmp, and the shared
+// folder (path.h). A change in another place gives no record.
 //
 // The interface is that of XNU (bsd/sys/fsevents.h and bsd/vfs/vfs_fsevents.c, read for the
 // numbers and the layout of a record; the code is new). A record of a stream:
@@ -162,12 +162,16 @@ void all_dropped() {
     if (s.write_fd >= 0) s.dropped = true;
 }
 
+std::string guest_of(const std::string& host) {
+  char guest[path::kMax];
+  return path::to_guest(host.c_str(), guest) ? guest : host;
+}
+
 // The file of a host path as a record has it. `gone`: the file is deleted, so its numbers
 // are those of its folder with a mode for its kind.
 File file_of(const std::string& host, bool gone, bool was_dir) {
   File f;
-  const size_t root = strlen(path::root());
-  f.guest_path = host.size() > root ? host.substr(root) : "/";
+  f.guest_path = guest_of(host);
   struct stat st {};
   if (!gone && lstat(host.c_str(), &st) == 0) {
     f.dev = static_cast<int32_t>(st.st_dev);
@@ -220,6 +224,8 @@ void* watcher(void*) {
     closedir(users);
   }
   for (const char* top : {"/Applications", "/Volumes", "/private/tmp"}) watch(root + top, 0, false, false);
+  // The shared folder: the user changes its files from the host.
+  if (path::share_host()[0]) watch(path::share_host(), 8, false, false);
 
   alignas(inotify_event) char buffer[16384];
   for (;;) {
@@ -259,7 +265,7 @@ void* watcher(void*) {
         if (to && to_folder != g_watches.end()) {
           const std::string dest = to_folder->second + "/" + to->name;
           File from = file_of(dest, false, is_dir), into = from;  // the file is at its new place
-          from.guest_path = host.substr(strlen(path::root()));
+          from.guest_path = guest_of(host);
           send(kRename, from, &into);
           to->mask = 0;  // done
           if (is_dir) watch(dest, 8, false, false);

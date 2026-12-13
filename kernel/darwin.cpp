@@ -245,6 +245,7 @@ uint32_t default_owner(const char* host_path, int fd) {
     buf[n] = 0;
     host_path = buf;
   }
+  if (path::in_share(host_path)) return 501;  // Apfelkern: the shared folder is the user's
   const char* m = strstr(host_path, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
   const char* u = strstr(host_path, "/Users/");

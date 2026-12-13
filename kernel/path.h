@@ -31,6 +31,20 @@ int chdir(const char* guest);
 int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out = nullptr,
             const char* base_guest = nullptr);
 
+// Apfelkern: the shared folder. One folder of the host is a folder of the guest, as a
+// mounted volume is: the guest path `guest` and all below it name `host_dir` and what is
+// in it. resolve walks the links of the folder as guest paths, so a link in it does not
+// lead to another place of the host. Returns false, with the reason in the log, if the
+// folders cannot be used. Call it once, after set_root and before the first program.
+bool set_share(const char* host_dir, const char* guest);
+// The host path is the shared folder or is in it.
+bool in_share(const char* host);
+// The host path is the shared folder. The guest must not remove or rename this one.
+bool is_share_top(const char* host);
+const char* share_host();  // "" with no shared folder
+// The guest path of a host path of the root or of the shared folder. False for another one.
+bool to_guest(const char* host, char* guest_out);
+
 // Resolved host paths. After link fails, return the Linux errno or zero for
 // a shared NetworkCache body. unlink_file follows unlink(2)'s return convention.
 int link_fallback(const char* src, const char* dst, int error);

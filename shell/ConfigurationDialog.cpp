@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDialogButtonBox>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -39,6 +40,22 @@ ConfigurationDialog::ConfigurationDialog(const Configuration& c, const QString& 
   clipboard_ = new QCheckBox(tr("Share the text of the clipboard with the system"), system);
   clipboard_->setChecked(c.clipboard);
   systemForm->addRow(QString(), clipboard_);
+  share_ = new QLineEdit(c.share, system);
+  share_->setPlaceholderText(tr("No shared folder"));
+  auto* shareBrowse = new QPushButton(tr("Choose…"), system);
+  auto* shareRow = new QHBoxLayout;
+  shareRow->addWidget(share_, 1);
+  shareRow->addWidget(shareBrowse);
+  systemForm->addRow(tr("Shared folder:"), shareRow);
+  shareState_ = new QLabel(system);
+  shareState_->setWordWrap(true);
+  systemForm->addRow(QString(), shareState_);
+  connect(shareBrowse, &QPushButton::clicked, this, [this] {
+    const QString start = share_->text().isEmpty() ? QDir::homePath() : share_->text();
+    const QString dir = QFileDialog::getExistingDirectory(this, tr("Shared folder"), start);
+    if (!dir.isEmpty()) share_->setText(dir);
+  });
+  connect(share_, &QLineEdit::textChanged, this, &ConfigurationDialog::check);
   all->addWidget(system);
 
   auto* screen = new QGroupBox(tr("Screen"), this);
@@ -105,6 +122,14 @@ void ConfigurationDialog::check() {
     rootState_->setText(tr("This folder has a prepared system."));
   else
     rootState_->setText(tr("This folder has no prepared system (no /sbin/launchd)."));
+  const QString share = share_->text().trimmed();
+  if (share.isEmpty())
+    shareState_->setText(tr("The system has no folder of this computer."));
+  else if (!QFileInfo(share).isDir())
+    shareState_->setText(tr("This folder does not exist. The system starts without a shared folder."));
+  else
+    shareState_->setText(tr("The system shows this folder as \"Shared\" on its Desktop. The programs of the system can "
+                            "read, change and delete the files in it."));
   if (ok_) ok_->setEnabled(validPanel(panel_->currentText().trimmed()));
 }
 
@@ -117,5 +142,6 @@ Configuration ConfigurationDialog::configuration() const {
     if (box->isChecked()) c.log << box->property("category").toString();
   c.only = only_->text().trimmed();
   c.clipboard = clipboard_->isChecked();
+  c.share = share_->text().trimmed();
   return c;
 }

@@ -26,6 +26,7 @@ struct Options {
   QStringList log;                             // --log categories
   QString only;                                // --only: the programs that the trace covers
   bool clipboard = true;                       // share the text of the clipboard with the guest
+  QString share;                               // --share: a folder of the host on the Desktop of the guest
   // What the program uses where the configuration of the user has no value, and whether the
   // command line set a value for this run (the configuration then does not change it).
   QString defaultRoot;

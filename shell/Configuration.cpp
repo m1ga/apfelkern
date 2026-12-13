@@ -37,6 +37,7 @@ Configuration Configuration::load() {
     if (log.contains(QLatin1String(kLogCategories[i].name))) c.log << QLatin1String(kLogCategories[i].name);
   c.only = s.value(QStringLiteral("only")).toString();
   c.clipboard = s.value(QStringLiteral("clipboard"), true).toBool();
+  c.share = s.value(QStringLiteral("share")).toString();
   return c;
 }
 
@@ -48,4 +49,5 @@ void Configuration::save() const {
   s.setValue(QStringLiteral("log"), log);
   s.setValue(QStringLiteral("only"), only);
   s.setValue(QStringLiteral("clipboard"), clipboard);
+  s.setValue(QStringLiteral("share"), share);
 }

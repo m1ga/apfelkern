@@ -33,5 +33,7 @@ class ConfigurationDialog : public QDialog {
   QList<QCheckBox*> log_;
   QLineEdit* only_;
   QCheckBox* clipboard_;
+  QLineEdit* share_;
+  QLabel* shareState_;
   QPushButton* ok_ = nullptr;
 };
