@@ -75,6 +75,7 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   bar->addAction(procDock->toggleViewAction());
   bar->addSeparator();
   bar->addAction(QIcon::fromTheme(QStringLiteral("configure")), tr("Configuration…"), this, &MainWindow::configure);
+  bar->addAction(QIcon::fromTheme(QStringLiteral("system-software-install")), tr("Set up a system…"), this, [this] { setup(); });
   state_ = new QLabel(this);
   statusBar()->addPermanentWidget(state_);
 
@@ -324,6 +325,28 @@ void MainWindow::configure() {
   log(process_.state() == QProcess::NotRunning
           ? tr("shell: the configuration is saved")
           : tr("shell: the configuration is saved. It applies when the kernel starts the next time."));
+}
+
+// The setup assistant makes a root. Its folder goes into the configuration of the user, and
+// the kernel starts on it if the user wants that. Returns whether there is a new root.
+bool MainWindow::setup(const QString& testFolder, const QString& testPackage) {
+  if (process_.state() != QProcess::NotRunning) {
+    log(tr("shell: stop the system before the setup of a new one"));
+    return false;
+  }
+  SetupSource source = options_.setup;
+  source.fwprep = options_.fwprep;
+  SetupAssistant assistant(source, this);
+  if (!testFolder.isEmpty()) QTimer::singleShot(0, &assistant, [&] { assistant.runTest(testFolder, testPackage); });
+  if (assistant.exec() != QDialog::Accepted || assistant.root().isEmpty()) return false;
+  Configuration c = Configuration::load();
+  c.root = assistant.root();
+  c.save();
+  options_.rootFixed = false;
+  apply(c);
+  log(tr("shell: the new system is in %1").arg(assistant.root()));
+  if (assistant.startNow()) startKernel();
+  return true;
 }
 
 void MainWindow::stopKernel() {

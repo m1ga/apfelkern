@@ -60,7 +60,7 @@ Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue 
 | `guest/session/` | `apfelkern-session`: Apfelkern code that runs inside macOS. `session.c` opens the graphical session of the user in the place of `loginwindow`. `clipboard.c` is the guest side of the shared clipboard, which the program runs in a second process. `network.c` gives `configd` the address and the DNS servers of the host. |
 | `tests/guest/` | Static x86_64 test programs in assembly. Exit status 0 means pass. |
 | `kernel/stub/` | `ikernel-stub`, built with the host compiler |
-| `shell/` | The Qt window: `MainWindow` (process, log), `PanelLink` (protocol), `PanelView` (picture, input), `Configuration` and `ConfigurationDialog` (what the user chose, kept in `~/.config/Apfelkern/Apfelkern.conf`), `ClipboardShare` (the host side of the shared clipboard) |
+| `shell/` | The Qt window: `MainWindow` (process, log), `PanelLink` (protocol), `PanelView` (picture, input), `Configuration` and `ConfigurationDialog` (what the user chose, kept in `~/.config/Apfelkern/Apfelkern.conf`), `ClipboardShare` (the host side of the shared clipboard), `SetupAssistant` (downloads the installer package of macOS 26 and runs `fwprep intel` on it) |
 | `link/panel_link.h` | The message numbers of the panel link, plain C, for both sides |
 | `scripts/dev/` | Debug tools for a running boot: picture, input, named stacks, code of a cache image |
 | `docs/desktop-debugging.md` | The debug methods and the findings of the desktop work |
@@ -83,6 +83,9 @@ build/kernel/ikernel --root work/root --scratch work/scratch /bin/zsh -c 'ls / |
 
 build/bin/apfelkern                 # open the window (starts ikernel, or ikernel-stub if there is none)
 QT_QPA_PLATFORM=offscreen build/bin/apfelkern --grab /tmp/x.png   # test with no display: save the first frame, quit
+build/bin/apfelkern --setup         # open the setup assistant (it also opens when the window has no system to start)
+QT_QPA_PLATFORM=offscreen build/bin/apfelkern --no-start --test-setup DIR --test-setup-package work/intel/InstallAssistant.pkg   # test: the whole setup into DIR with no user (3 minutes, 26 GB), exit status 0 when DIR/root exists
+QT_QPA_PLATFORM=offscreen build/bin/apfelkern --grab-setup /tmp/s.png   # test: save a picture of the second page of the setup assistant, quit
 QT_QPA_PLATFORM=offscreen build/bin/apfelkern --grab-configuration /tmp/c.png   # test: save a picture of the configuration dialog, quit
 build/kernel/p0probe             # the host probe, exit status 0 when all probes pass
 (cd tools/fwprep && go test .)   # unit tests of the firmware tool
@@ -163,6 +166,7 @@ The `seccomp` filter depends on this fact: it traps a system call by the address
 - The window and `scripts/boot.sh` use the same root and scratch folder. Run only one of them at a time.
 - The window reads the configuration of the user. In a test, set `XDG_CONFIG_HOME` to an empty folder, so that the test has the defaults and does not read or change the file of the user. `--kernel SCRIPT` with a script that writes its arguments to a file shows what the window gives the kernel.
 - Run all four test commands after a kernel change: `go test .` in `tools/fwprep`, `scripts/test-guest.sh`, `scripts/test-root.sh`, and `scripts/test-root.sh work/root-intel`.
+- The setup assistant makes the root as `DIR/root.part` and renames it to `DIR/root` at the end. So a folder with the name `root` is always complete. `--setup-url URL --setup-size BYTES` point the download at a test server. Run a setup test in a folder under `work/`, with `XDG_CONFIG_HOME` set, because the assistant writes the new root folder into the configuration.
 - Web requests use a generic client name and carry no name of the user or the project.
 
 ## Where to read more

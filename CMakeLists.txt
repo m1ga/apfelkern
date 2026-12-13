@@ -26,6 +26,7 @@ add_executable(apfelkern
   shell/ConfigurationDialog.cpp
   shell/PanelLink.cpp
   shell/PanelView.cpp
+  shell/SetupAssistant.cpp
 )
 target_include_directories(apfelkern PRIVATE link)
 target_link_libraries(apfelkern PRIVATE Qt6::Widgets Qt6::Network)

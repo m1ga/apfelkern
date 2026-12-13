@@ -55,6 +55,21 @@ The firmware tool needs Go. The guest tests need `clang` and `llvm-objcopy`.
 7. Run `build/host/fwprep install -device MacBookAir10,1 -arch x86_64 -keep -firmware work/firmware -root work/root -ikernel build/kernel/ikernel` to make `work/root`.
 8. Run `scripts/test-root.sh` to run firmware commands under `ikernel`.
 
+## Set up the desktop system
+
+The desktop needs the system of macOS 26 for Intel Macs. The setup assistant of the window makes it.
+The assistant needs the kernel, the firmware tool and the session program.
+
+1. Run `scripts/build.sh`, `scripts/build-kernel.sh`, `scripts/build-fwprep.sh` and `scripts/build-session.sh`.
+2. Run `build/bin/apfelkern`. If the window has no system to start, the setup assistant opens. You can also open it with "Set up a system…" in the toolbar.
+3. Choose the download from Apple (18.4 GB), or give an `InstallAssistant.pkg` of macOS 26 that you have.
+4. Choose the folder for the system. The default is `~/.local/share/Apfelkern`. The system needs 28 GB in it.
+5. Wait for the download and the unpack step. If the connection breaks, the download continues. If you stop the setup, the next setup continues the download.
+6. Select "Finish". The window keeps the root folder in its configuration and starts the system.
+
+The installer package stays in the folder of the system. Apfelkern does not need it after the setup, so you can delete it.
+The license of macOS permits its use on Apple-branded computers only. You decide if and where you use the software.
+
 ## Options of the window
 
 `apfelkern` starts `ikernel` from its own folder. If that file does not exist, it starts `ikernel-stub`.
@@ -67,6 +82,8 @@ The firmware tool needs Go. The guest tests need `clang` and `llvm-objcopy`.
 | `--port N` | The TCP port of the panel link. The default is `27042`. |
 | `--kernel-arg ARG` | One more argument for the kernel. Repeat the option for more. |
 | `--no-start` | Do not start the kernel when the window opens |
+| `--share DIR` | For one run: show this folder of the host as "Shared" on the Desktop of the guest |
+| `--setup` | Open the setup assistant |
 | `--grab FILE` | For tests: save the window with its first frame to `FILE` and quit |
 
 The last argument is the first guest program. The default is `/sbin/launchd`.

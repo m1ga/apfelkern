@@ -36,6 +36,12 @@ int main(int argc, char** argv) {
       {QStringLiteral("grab"), QStringLiteral("Test: save the window with its first frame to this file and quit."), QStringLiteral("file")},
       {QStringLiteral("share"), QStringLiteral("A folder of this computer that the system shows as \"Shared\" on its Desktop, for this run."), QStringLiteral("dir")},
       {QStringLiteral("fwprep"), QStringLiteral("The firmware tool, which installs a dropped disk image. Default: fwprep beside this program, in build/host, or in the PATH."), QStringLiteral("path")},
+      {QStringLiteral("setup"), QStringLiteral("Open the setup assistant, which makes a system from the installer of macOS.")},
+      {QStringLiteral("setup-url"), QStringLiteral("Test: the address that the setup assistant downloads the installer package from."), QStringLiteral("url")},
+      {QStringLiteral("setup-size"), QStringLiteral("Test: the size of that package in bytes."), QStringLiteral("bytes")},
+      {QStringLiteral("test-setup"), QStringLiteral("Test: run the setup assistant with no user, with this folder for the system, and quit."), QStringLiteral("dir")},
+      {QStringLiteral("test-setup-package"), QStringLiteral("Test: with --test-setup, use this installer package and download none."), QStringLiteral("file")},
+      {QStringLiteral("grab-setup"), QStringLiteral("Test: save a picture of the second page of the setup assistant to this file and quit."), QStringLiteral("file")},
       {QStringLiteral("test-focus-loss"), QStringLiteral("Test: press Option and A in the picture, then take the focus away from it.")},
       {QStringLiteral("test-drop"), QStringLiteral("Test: one second after the start, copy this file into the system as a drop on the window does (repeat for more)."), QStringLiteral("file")},
       {QStringLiteral("grab-configuration"), QStringLiteral("Test: save a picture of the configuration dialog to this file and quit."), QStringLiteral("file")},
@@ -70,6 +76,11 @@ int main(int argc, char** argv) {
   o.clipboard = stored.clipboard;
   o.share = parser.isSet(QStringLiteral("share")) ? parser.value(QStringLiteral("share")) : stored.share;
   if (parser.isSet(QStringLiteral("port"))) o.port = parser.value(QStringLiteral("port")).toUShort();
+  o.setup.url = parser.isSet(QStringLiteral("setup-url")) ? parser.value(QStringLiteral("setup-url")) : SetupSource::defaultUrl();
+  o.setup.size = parser.isSet(QStringLiteral("setup-url")) ? parser.value(QStringLiteral("setup-size")).toLongLong() : SetupSource::defaultSize();
+  o.setup.folder = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/Apfelkern");
+  for (const QString& path : {bin.filePath(QStringLiteral("apfelkern-session")), bin.filePath(QStringLiteral("../guest-session/apfelkern-session"))})
+    if (o.setup.session.isEmpty() && QFileInfo(path).isFile()) o.setup.session = QFileInfo(path).canonicalFilePath();
   o.extra = parser.values(QStringLiteral("kernel-arg"));
   o.grab = parser.value(QStringLiteral("grab"));
   o.fwprep = parser.value(QStringLiteral("fwprep"));
@@ -102,10 +113,31 @@ int main(int argc, char** argv) {
     return app.exec();
   }
 
+  if (parser.isSet(QStringLiteral("grab-setup"))) {
+    o.setup.fwprep = o.fwprep;
+    SetupAssistant assistant(o.setup);
+    assistant.show();
+    assistant.next();
+    const QString file = parser.value(QStringLiteral("grab-setup"));
+    QTimer::singleShot(200, &assistant, [&assistant, file] {
+      assistant.grab().save(file);
+      QApplication::quit();
+    });
+    return app.exec();
+  }
+
   MainWindow window(o);
   window.resize(1100, 860);
   window.show();
-  if (!parser.isSet(QStringLiteral("no-start"))) window.startKernel();
+  if (parser.isSet(QStringLiteral("test-setup"))) {
+    const bool made = window.setup(parser.value(QStringLiteral("test-setup")), parser.value(QStringLiteral("test-setup-package")));
+    return made ? 0 : 1;
+  }
+  // With a real kernel and no system to run, the setup assistant comes first.
+  const bool noSystem = real && !QFileInfo::exists(o.root + QStringLiteral("/sbin/launchd")) && o.program == QStringLiteral("/sbin/launchd");
+  if (parser.isSet(QStringLiteral("setup")) || (noSystem && !parser.isSet(QStringLiteral("no-start")) && o.grab.isEmpty()))
+    QTimer::singleShot(0, &window, [&window] { window.setup(); });
+  else if (!parser.isSet(QStringLiteral("no-start"))) window.startKernel();
   const QStringList drops = parser.values(QStringLiteral("test-drop"));
   if (!drops.isEmpty()) QTimer::singleShot(1000, &window, [&window, drops] { window.dropFiles(drops); });
   if (parser.isSet(QStringLiteral("test-focus-loss"))) QTimer::singleShot(1500, &window, [&window] { window.testFocusLoss(); });

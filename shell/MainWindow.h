@@ -4,6 +4,8 @@
 #pragma once
 #include <QFile>
 #include <QMainWindow>
+
+#include "SetupAssistant.h"
 #include <QProcess>
 #include <QStringList>
 #include <QTimer>
@@ -36,6 +38,7 @@ struct Options {
   quint16 port = 27042;                        // --panel-port
   QStringList extra;                           // more ikernel options, before the program
   QString grab;                                // test: save the first frame here and quit
+  SetupSource setup;                           // what the setup assistant works with
   QString fwprep;                              // the firmware tool, which installs a dropped disk image
 };
 
@@ -47,6 +50,8 @@ class MainWindow : public QMainWindow {
   void startKernel();
   void stopKernel();
   void configure();
+  // Opens the setup assistant. With a test folder it runs with no user (and with this package, if given).
+  bool setup(const QString& testFolder = QString(), const QString& testPackage = QString());
   // Copies files of the host into the Desktop folder of the guest user.
   void dropFiles(const QStringList& paths);
   void copyToDesktop(const QStringList& paths);
