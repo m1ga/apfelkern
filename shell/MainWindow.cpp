@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "MainWindow.h"
+
+#include <QApplication>
+#include <QDockWidget>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QDir>
+#include <QFile>
+#include <QLabel>
+#include <QListWidget>
+#include <QMap>
+#include <QPlainTextEdit>
+#include <QStatusBar>
+#include <QTimer>
+#include <QToolBar>
+
+#include <signal.h>
+#include <unistd.h>
+
+#include <thread>
+
+#include "ClipboardShare.h"
+#include "Configuration.h"
+#include "ConfigurationDialog.h"
+#include "PanelLink.h"
+#include "PanelView.h"
+
+MainWindow::MainWindow(const Options& options) : options_(options) {
+  setWindowTitle(QStringLiteral("Apfelkern"));
+  link_ = new PanelLink(this);
+  clipboard_ = new ClipboardShare(this);
+  connect(clipboard_, &ClipboardShare::shared, this, [this](bool toGuest, qsizetype bytes) {
+    log(toGuest ? tr("shell: clipboard: %1 bytes of text to the system").arg(bytes)
+                : tr("shell: clipboard: %1 bytes of text from the system").arg(bytes));
+  });
+  view_ = new PanelView(link_, this);
+  connect(view_, &PanelView::filesDropped, this, &MainWindow::dropFiles);
+  setCentralWidget(view_);
+
+  log_ = new QPlainTextEdit(this);
+  log_->setReadOnly(true);
+  log_->setMaximumBlockCount(5000);
+  log_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+  auto* dock = new QDockWidget(tr("Kernel log"), this);
+  dock->setObjectName(QStringLiteral("log"));
+  dock->setWidget(log_);
+  addDockWidget(Qt::BottomDockWidgetArea, dock);
+  resizeDocks({dock}, {140}, Qt::Vertical);
+
+  processes_ = new QListWidget(this);
+  processes_->setFont(log_->font());
+  auto* procDock = new QDockWidget(tr("Guest processes"), this);
+  procDock->setObjectName(QStringLiteral("processes"));
+  procDock->setWidget(processes_);
+  addDockWidget(Qt::RightDockWidgetArea, procDock);
+  resizeDocks({procDock}, {260}, Qt::Horizontal);
+  poll_ = new QTimer(this);
+  poll_->setInterval(1000);
+  connect(poll_, &QTimer::timeout, this, &MainWindow::updateProcesses);
+
+  QToolBar* bar = addToolBar(tr("Kernel"));
+  bar->setMovable(false);
+  start_ = bar->addAction(QIcon::fromTheme(QStringLiteral("media-playback-start")), tr("Start"), this,
+                          &MainWindow::startKernel);
+  stop_ = bar->addAction(QIcon::fromTheme(QStringLiteral("media-playback-stop")), tr("Stop"), this,
+                         &MainWindow::stopKernel);
+  bar->addAction(dock->toggleViewAction());
+  bar->addAction(procDock->toggleViewAction());
+  bar->addSeparator();
+  bar->addAction(QIcon::fromTheme(QStringLiteral("configure")), tr("Configuration…"), this, &MainWindow::configure);
+  state_ = new QLabel(this);
+  statusBar()->addPermanentWidget(state_);
+
+  // The kernel leads its own process group: every guest process is a child of it (fork), so
+  // one signal to the group stops them all, and nothing else.
+  process_.setChildProcessModifier([] { setpgid(0, 0); });
+  process_.setProcessChannelMode(QProcess::MergedChannels);
+  connect(&process_, &QProcess::readyReadStandardOutput, this, [this] {
+    while (process_.canReadLine()) log(QString::fromLocal8Bit(process_.readLine()).trimmed());
+  });
+  connect(&process_, &QProcess::started, this, [this] {
+    log(tr("shell: started %1 (pid %2)").arg(options_.kernel).arg(process_.processId()));
+    link_->start(options_.port);
+    poll_->start();
+    if (options_.clipboard && !options_.root.isEmpty()) clipboard_->start(ClipboardShare::folderIn(options_.root));
+    updateState();
+  });
+  connect(&process_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+    if (e == QProcess::FailedToStart) log(tr("shell: cannot start %1: %2").arg(options_.kernel, process_.errorString()));
+    updateState();
+  });
+  connect(&process_, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+    // launchd ends a shut down or a restart of macOS with reboot(), and the kernel gives its
+    // first process the exit status 'H' or 'R' then (kernel/bsd_misc.cpp, B_reboot).
+    const bool shutDown = status == QProcess::NormalExit && code == 'H';
+    const bool restart = status == QProcess::NormalExit && code == 'R';
+    log(status == QProcess::CrashExit ? tr("shell: the kernel ended on a signal")
+        : shutDown                    ? tr("shell: macOS shut down")
+        : restart                     ? tr("shell: macOS restarts")
+                                      : tr("shell: the kernel ended with status %1").arg(code));
+    link_->stop();
+    clipboard_->stop();
+    view_->clear();
+    poll_->stop();
+    killGuests();
+    updateProcesses();
+    updateState();
+    if (restart) QTimer::singleShot(0, this, &MainWindow::startKernel);
+  });
+  connect(link_, &PanelLink::frame, this, [this](const QImage& image, quint32) {
+    view_->setFrame(image);
+    if (++frames_ == 1 && !options_.grab.isEmpty()) {
+      // Test mode: one more turn of the event loop so the frame is painted, then save.
+      QTimer::singleShot(200, this, [this] {
+        grab().save(options_.grab);
+        close();
+      });
+    }
+    updateState();
+  });
+  connect(link_, &PanelLink::power, this, [this](bool on, quint32) { view_->setPower(on); });
+  connect(link_, &PanelLink::connectedChanged, this, [this](bool) { updateState(); });
+  updateState();
+  view_->setFocus();
+}
+
+MainWindow::~MainWindow() { stopKernel(); }
+
+void MainWindow::log(const QString& line) { log_->appendPlainText(line); }
+
+void MainWindow::startKernel() {
+  if (process_.state() != QProcess::NotRunning) return;
+  if (!QFileInfo(options_.kernel).isExecutable()) {
+    log(tr("shell: no kernel at %1. Build the project, or give --kernel PATH.").arg(options_.kernel));
+    return;
+  }
+  // Guest processes of an earlier boot must not meet the new one: they share its files.
+  killGuests();
+  QStringList args;
+  if (!options_.scratch.isEmpty()) {
+    QDir(options_.scratch).removeRecursively();
+    QDir().mkpath(options_.scratch);
+    args << QStringLiteral("--scratch") << options_.scratch;
+  }
+  if (!options_.root.isEmpty()) args << QStringLiteral("--root") << options_.root;
+  args << QStringLiteral("--panel-port") << QString::number(options_.port);
+  args << QStringLiteral("--panel") << options_.panel;
+  if (options_.refresh > 0) args << QStringLiteral("--refresh") << QString::number(options_.refresh);
+  if (!options_.log.isEmpty()) args << QStringLiteral("--log") << options_.log.join(QLatin1Char(','));
+  if (!options_.only.isEmpty()) args << QStringLiteral("--only") << options_.only;
+  args << options_.extra << options_.program;
+  frames_ = 0;
+  log(tr("shell: %1 %2").arg(options_.kernel, args.join(QLatin1Char(' '))));
+  process_.start(options_.kernel, args);
+}
+
+// Takes the configuration of the user into the options of the next start. A value that the
+// command line set for this run stays.
+void MainWindow::apply(const Configuration& c) {
+  if (!options_.rootFixed) options_.root = c.root.isEmpty() ? options_.defaultRoot : c.root;
+  if (!options_.panelFixed) options_.panel = c.panel.isEmpty() ? options_.defaultPanel : c.panel;
+  options_.refresh = c.refresh;
+  options_.log = c.log;
+  options_.only = c.only;
+  options_.clipboard = c.clipboard;
+}
+
+namespace {
+
+// A name in `folder` that no file has yet: "name.ext", then "name 2.ext", "name 3.ext".
+QString freeName(const QString& folder, const QString& name) {
+  if (!QFileInfo::exists(folder + QLatin1Char('/') + name)) return name;
+  const int dot = name.lastIndexOf(QLatin1Char('.'));
+  const QString base = dot > 0 ? name.left(dot) : name, ext = dot > 0 ? name.mid(dot) : QString();
+  for (int n = 2;; ++n) {
+    const QString next = QStringLiteral("%1 %2%3").arg(base).arg(n).arg(ext);
+    if (!QFileInfo::exists(folder + QLatin1Char('/') + next)) return next;
+  }
+}
+
+// Copies a file, a folder with what is in it, or a symbolic link as a link. Returns how
+// many files it could not copy.
+int copyTree(const QString& from, const QString& to) {
+  const QFileInfo info(from);
+  if (info.isSymLink()) return QFile::link(info.symLinkTarget(), to) ? 0 : 1;
+  if (!info.isDir()) return QFile::copy(from, to) ? 0 : 1;
+  if (!QDir().mkpath(to)) return 1;
+  int failed = 0;
+  const QStringList names = QDir(from).entryList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+  for (const QString& name : names) failed += copyTree(from + QLatin1Char('/') + name, to + QLatin1Char('/') + name);
+  return failed;
+}
+
+}  // namespace
+
+// The files go to the Desktop folder of the guest user, where the Finder shows them. The
+// kernel tells the guest about the new files (kernel/arch/x86_64/fsevents.cpp). The copy
+// runs in a thread of its own, so that a large file does not stop the window.
+void MainWindow::dropFiles(const QStringList& paths) {
+  if (options_.root.isEmpty() || process_.state() == QProcess::NotRunning) {
+    log(tr("shell: a file can be dropped only while the system runs"));
+    return;
+  }
+  // The user that fwprep makes (tools/fwprep/intel_session.go, intelSessionUser).
+  const QString desktop = options_.root + QStringLiteral("/Users/darwin/Desktop");
+  if (!QFileInfo(desktop).isDir()) {
+    log(tr("shell: the system has no folder %1").arg(desktop));
+    return;
+  }
+  log(tr("shell: copying %n file(s) to the Desktop of the system", nullptr, static_cast<int>(paths.size())));
+  std::thread([this, paths, desktop] {
+    int failed = 0;
+    for (const QString& path : paths) {
+      const QString name = freeName(desktop, QFileInfo(path).fileName());
+      failed += copyTree(path, desktop + QLatin1Char('/') + name);
+    }
+    QMetaObject::invokeMethod(this, [this, failed] {
+      log(failed ? tr("shell: the copy is done, %n file(s) could not be copied", nullptr, failed)
+                 : tr("shell: the copy is done"));
+    }, Qt::QueuedConnection);
+  }).detach();
+}
+
+void MainWindow::configure() {
+  ConfigurationDialog dialog(Configuration::load(), options_.defaultRoot, options_.defaultPanel, this);
+  if (dialog.exec() != QDialog::Accepted) return;
+  const Configuration c = dialog.configuration();
+  c.save();
+  apply(c);
+  log(process_.state() == QProcess::NotRunning
+          ? tr("shell: the configuration is saved")
+          : tr("shell: the configuration is saved. It applies when the kernel starts the next time."));
+}
+
+void MainWindow::stopKernel() {
+  link_->stop();
+  if (process_.state() == QProcess::NotRunning) return;
+  // The group is the kernel's own (see the constructor): its pid is the group's id.
+  const pid_t group = static_cast<pid_t>(process_.processId());
+  if (group > 1) ::kill(-group, SIGTERM);
+  if (!process_.waitForFinished(2000)) {
+    if (group > 1) ::kill(-group, SIGKILL);
+    process_.waitForFinished(2000);
+  }
+  killGuests();
+}
+
+// The host processes that run the kernel's program. A guest process is a fork of the kernel
+// with a session of its own, so the group's signal does not reach it.
+QList<qint64> MainWindow::guests() const {
+  QList<qint64> found;
+  const QString kernel = QFileInfo(options_.kernel).canonicalFilePath();
+  if (kernel.isEmpty()) return found;
+  const QStringList entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+  for (const QString& name : entries) {
+    bool number = false;
+    const qint64 pid = name.toLongLong(&number);
+    if (!number || pid == process_.processId()) continue;
+    // A build replaces the file: a guest of an earlier build names it with " (deleted)".
+    const QString exe = QFile::symLinkTarget(QStringLiteral("/proc/%1/exe").arg(pid));
+    if (exe == kernel || exe == kernel + QStringLiteral(" (deleted)")) found << pid;
+  }
+  return found;
+}
+
+void MainWindow::killGuests() {
+  for (int round = 0; round < 3; ++round) {
+    const QList<qint64> pids = guests();
+    if (pids.isEmpty()) return;
+    for (qint64 pid : pids) ::kill(static_cast<pid_t>(pid), SIGKILL);
+    usleep(300 * 1000);
+  }
+}
+
+// The guest programs that run now, by name, with how many processes each has.
+void MainWindow::updateProcesses() {
+  QMap<QString, int> names;
+  int total = 0;
+  for (qint64 pid : guests()) {
+    QFile comm(QStringLiteral("/proc/%1/comm").arg(pid));
+    if (!comm.open(QIODevice::ReadOnly)) continue;
+    ++names[QString::fromLocal8Bit(comm.readAll()).trimmed()];
+    ++total;
+  }
+  processes_->clear();
+  for (auto it = names.constBegin(); it != names.constEnd(); ++it)
+    processes_->addItem(it.value() > 1 ? QStringLiteral("%1 (%2)").arg(it.key()).arg(it.value()) : it.key());
+  guestCount_ = total;
+  updateState();
+}
+
+void MainWindow::updateState() {
+  const bool running = process_.state() != QProcess::NotRunning;
+  start_->setEnabled(!running);
+  stop_->setEnabled(running);
+  state_->setText(!running ? tr("Kernel stopped")
+                  : !link_->connected() ? tr("Kernel running, %1 guest processes, no screen yet").arg(guestCount_)
+                                        : tr("Kernel running, %1 guest processes, %2 frames").arg(guestCount_).arg(frames_));
+}

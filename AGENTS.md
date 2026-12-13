@@ -1,0 +1,181 @@
+# AGENTS.md
+
+Guidance for coding agents that work in the Apfelkern repository.
+Read this file first. Read [PLAN.md](PLAN.md) before you start a phase, because it holds the order of the work and the test that ends each phase.
+
+## Project overview
+
+Apfelkern runs the x86_64 user space of macOS on x86_64 Linux, inside a native Qt window, without processor emulation.
+It builds on `ikernel`, the XNU stand-in of the iDroid project (<https://github.com/tiann/iDroid>, GPL-3.0-or-later).
+iDroid runs arm64 code of iOS and macOS on arm64 Android. Apfelkern ports the same kernel to x86_64 and replaces the Android app with a desktop window.
+
+The project has three parts:
+
+- The kernel side (`kernel/`): `ikernel` for x86_64, a static program. It maps the macOS programs, runs their code on the processor and answers their system calls.
+- The window (`shell/`): `apfelkern`, a Qt 6 program. It starts `ikernel` as a child process and shows the guest screen through the panel link.
+- The firmware tool (`tools/fwprep/`): a copy of the iDroid tool, with an x86_64 path. It unpacks the firmware and prepares the shared cache.
+
+## State of the work
+
+Phases 0 to 6 of PLAN.md work, and phase 7 is in progress. Two roots exist under `work/`.
+`work/root` is the x86_64 part of the universal firmware (macOS 27.2.1). It runs command line programs only, because its desktop programs have arm64 code only.
+`work/root-intel` is Intel macOS 26.7.3 (25G342, model `MacBookPro16,2`). `launchd` boots about 140 processes in it.
+The window shows the menu bar, the Sonoma wallpaper, the desktop of the Finder with the disk icon, the Dock with its icons, and the mouse pointer.
+The Finder opens windows and lists folders with their icons. The menus and the keys work. Terminal starts from the Dock and runs commands. Icons in a Finder window take clicks and double clicks. Activity Monitor shows the process list and the CPU values. The to-do list is in PLAN.md, "Phase 7: The desktop in the window".
+Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue the desktop work.
+
+| Part | State |
+| --- | --- |
+| `shell/` (`apfelkern`) | Works. It starts `ikernel` on `work/root-intel`, shows the frames, and sends the mouse and the keys. |
+| `kernel/stub/` (`ikernel-stub`) | Works. It serves the panel link with a test picture. It runs no guest code. |
+| `kernel/arch/x86_64/start.c` | Works. It moves the host stack and reserves the high guest range before the C library starts. |
+| `spikes/p0probe.c` | All probes pass in a static build, on 30 runs in a row. |
+| `tools/fwprep/` | `fwprep install -arch x86_64` creates the root folder with the x86_64 cache. Its unit tests pass. |
+| `kernel/` (`ikernel`) | `scripts/test-guest.sh` (8 static programs) and `scripts/test-root.sh` (20 firmware commands, on both roots) pass. |
+| `guest/session/` (`apfelkern-session`) | Works. It replaces `loginwindow`, opens the user session and starts the Dock and the Finder. `fwprep` installs it under the name `loginwindow`, because `WindowServer` asks for this name. |
+| Keys, wheel, right mouse button | Work with scripted input (`scripts/dev/input.py`). Not tested in the real window. |
+| Debug probes, `thread_get_state` | Written, not reached by a test. |
+| AVX machine context for the guest, `gettimeofday` data in the commpage | Not written. |
+
+## Rules that do not change
+
+- Nothing of Apple. Never commit firmware, shared caches, plists, device trees, keys, or anything that comes out of a firmware image. `work/` holds such files and Git ignores it.
+- Clean-room code. Do not copy code from the APSL sources of Apple (XNU, dyld, libdispatch). Read them to understand behavior, then write new code. Interface names, call numbers and struct layouts are permitted when the file states their origin.
+- License. Every new source file starts with `SPDX-License-Identifier: GPL-3.0-or-later` (line 2 after a `#!` line). Files under `tools/fwprep/aea/` keep `MIT`.
+- Copies from iDroid keep their path, their SPDX line and their notices. The commit message states the iDroid commit, for example "from iDroid bb5e85d kernel/ipc.cpp".
+- A change inside a copied file is small and has a comment that starts with `Apfelkern:`. Put new x86_64 code in a new file where that is possible (`kernel/arch/x86_64/`, `tools/fwprep/x86_64.go`).
+- Match XNU and the firmware. Judge a change by what the firmware does. Use iDroid `tests/abi/` to compare with real XNU.
+- `tools/fwprep` is the one place that prepares firmware. Do not write a second tool or a script that changes the root.
+- The panel link protocol (`link/panel_link.h`, from iDroid `kernel/hostlink.h`) stays compatible with iDroid. Add messages, do not change the existing ones.
+- Commit only when the user asks. Never commit anything under `work/` or `build/`.
+
+## Repository map
+
+| Path | Role |
+| --- | --- |
+| `PLAN.md` | The phases, the copy table for each `ikernel` file, the differences between arm64 and x86_64, the risks |
+| `kernel/CMakeLists.txt` | The kernel side, its own CMake project, built with the Android NDK for x86_64 |
+| `kernel/*.cpp`, `kernel/gen/` | The `ikernel` sources of iDroid `bb5e85d`, with x86_64 code under `#ifdef __x86_64__`. The kernel parts of seven later iDroid commits are merged: `1400566`, `5775efd`, `fd20e02`, `8b401b2`, `bc3d328`, `72e9bf4` and `3ec4ae0`. |
+| `kernel/arch/x86_64/` | Processor code: `start.c` (ELF entry point of every kernel-side program), `entry.S`, `trap.cpp`, `regs.h`, `commpage.cpp`. Also `hostnet.cpp`, which writes the network of the host to a file of the root. `hosttime.cpp` points the two time zone links of the root at the zone of the host. |
+| `guest/session/` | `apfelkern-session`: Apfelkern code that runs inside macOS. `session.c` opens the graphical session of the user in the place of `loginwindow`. `clipboard.c` is the guest side of the shared clipboard, which the program runs in a second process. `network.c` gives `configd` the address and the DNS servers of the host. |
+| `tests/guest/` | Static x86_64 test programs in assembly. Exit status 0 means pass. |
+| `kernel/stub/` | `ikernel-stub`, built with the host compiler |
+| `shell/` | The Qt window: `MainWindow` (process, log), `PanelLink` (protocol), `PanelView` (picture, input), `Configuration` and `ConfigurationDialog` (what the user chose, kept in `~/.config/Apfelkern/Apfelkern.conf`), `ClipboardShare` (the host side of the shared clipboard) |
+| `link/panel_link.h` | The message numbers of the panel link, plain C, for both sides |
+| `scripts/dev/` | Debug tools for a running boot: picture, input, named stacks, code of a cache image |
+| `docs/desktop-debugging.md` | The debug methods and the findings of the desktop work |
+| `tools/fwprep/` | The firmware tool (Go, cgo for LZFSE). Apfelkern files: `x86_64.go` (x86_64 cache, Rosetta cryptex), `intel.go`, `intel_cryptex.go`, `intel_registry.go`, `intel_session.go` and `intel_hardware.go` (the Intel installer package, its cryptex, the registry of the Intel Mac, the install step of the session program with the desktop defaults, and the parts for missing hardware that it disables), and their tests. |
+| `spikes/p0probe.c` | The host probe: trap, `gs` base, address space, threads, `fork` |
+| `scripts/` | Build and test scripts, the firmware download, `macho-archs.py`, `mkmacho.py` |
+| `work/`, `build/` | Firmware and build outputs. Git ignores both. |
+
+## Commands
+
+```sh
+scripts/build.sh                 # window and stub -> build/bin/apfelkern, build/bin/ikernel-stub
+scripts/build-kernel.sh          # kernel side with the NDK -> build/kernel/ikernel, build/kernel/p0probe
+scripts/build-fwprep.sh          # firmware tool -> build/host/fwprep
+scripts/build-guest.sh           # tests/guest -> build/guest (needs clang and llvm-objcopy, no SDK)
+scripts/test-guest.sh [test...]  # run the guest tests under ikernel, in the empty root work/testroot
+scripts/test-root.sh             # run firmware commands under ikernel (needs work/root)
+build/kernel/ikernel --root work/testroot --log trap /hello   # one program, with each system call in the log
+build/kernel/ikernel --root work/root --scratch work/scratch /bin/zsh -c 'ls / | wc -l'   # a firmware program
+
+build/bin/apfelkern                 # open the window (starts ikernel, or ikernel-stub if there is none)
+QT_QPA_PLATFORM=offscreen build/bin/apfelkern --grab /tmp/x.png   # test with no display: save the first frame, quit
+QT_QPA_PLATFORM=offscreen build/bin/apfelkern --grab-configuration /tmp/c.png   # test: save a picture of the configuration dialog, quit
+build/kernel/p0probe             # the host probe, exit status 0 when all probes pass
+(cd tools/fwprep && go test .)   # unit tests of the firmware tool
+
+scripts/fetch-firmware.py --out work/firmware            # download the firmware members (about 19 GB)
+build/host/fwprep ls work/firmware/IMAGE.aea /PATH       # look into an image
+build/host/fwprep extract IMAGE DIR PATH                 # unpack PATH of an image (PATH has no leading slash)
+build/host/fwprep cacheinfo FILE                         # header facts of a shared cache
+build/host/fwprep intel -root work/root-intel work/intel/InstallAssistant.pkg   # the Intel root of macOS 26 (26 GB, 3 minutes)
+scripts/test-root.sh work/root-intel   # the same checks on the Intel root
+build/host/fwprep intel -registry work/root-intel   # write the registry and the identity of the Intel root again
+scripts/build-session.sh          # guest/session -> build/guest-session/apfelkern-session (clang, ld64.lld, python3, no SDK)
+scripts/boot.sh --log trap --only loginwindow   # then: grep -a 'apfelkern-session:' work/boot/boot.log (display, spaces, windows)
+scripts/sign-entitlements.py PROGRAM ENTITLEMENTS.plist   # ad hoc signature with entitlements (build-session.sh runs it)
+build/host/fwprep intel -session build/guest-session/apfelkern-session -desktop work/root-intel   # make it the loginwindow job
+scripts/boot.sh --log missing     # boot launchd of work/root-intel, log in work/boot/boot.log
+build/bin/apfelkern --kernel-arg --log --kernel-arg missing   # the same boot in the window: screen, log, guest processes
+scripts/sym.py 0x7ff8053987e7     # name a guest address of the shared cache of work/root-intel
+scripts/boot.sh ps                # the guest processes that run
+scripts/boot.sh stop              # stop every process of the boot (always do this before the next boot)
+build/host/fwprep install -device MacBookAir10,1 -arch x86_64 -keep \
+  -firmware work/firmware -root work/root -ikernel build/kernel/ikernel   # make the root (29 GB, one minute)
+scripts/macho-archs.py FILE...                           # the processor slices of Mach-O files
+scripts/dev/grab.py OUT.png       # save one frame of a running boot
+scripts/dev/input.py click 0.675 0.95   # send a click to a running boot (also: dclick, rclick, wheel, move, ptr, key, combo, type)
+scripts/dev/stacks.py work/boot/boot.log scripts/sym.py Finder 16   # name the stacks after kill -30 HOSTPID
+```
+
+## How the kernel side is built
+
+The kernel side uses the Android NDK with `ANDROID_ABI=x86_64`, as iDroid uses it for arm64.
+A static bionic program needs only the Linux kernel, so it runs on desktop Linux unchanged.
+This choice lets the `ikernel` sources of iDroid compile with the C library that they already use.
+Fedora does not install a static glibc by default.
+
+Every kernel-side program links `kernel/arch/x86_64/start.c` and uses `-static -Wl,-e,apfelkern_start`.
+The result is a non-PIE program at `0x200000`, so all host code stays below 4 GiB.
+The `seccomp` filter depends on this fact: it traps a system call by the address of its instruction.
+
+## Facts about x86_64 that cost time
+
+- The address space. macOS for x86_64 has its shared region at `0x7FF800000000` and its commpage at `0x7FFFFFE00000`. Linux puts the stack of a new process in the same range. `start.c` copies the start block to a new stack below `0xE0000000`, unmaps the whole range and reserves it with no access. If the vDSO is in the range, `start.c` hides it from the C library.
+- The guest ranges. The filter traps instructions in two ranges: from 4 GiB to `0x700000000000`, and from `0x7FF800000000` up. Host code and host mappings must stay outside both.
+- The trap. A Darwin call has `rax` = class << 24 or number (class 1 Mach, 2 BSD, 3 machine dependent). The `SIGSYS` handler finds the number in `si_syscall` and in `REG_RAX`. It returns the result in `REG_RAX` and clears or sets the carry flag in `REG_EFL`.
+- The thread pointer. macOS code reads thread data through `gs`. Linux and bionic use `fs`. Set the `gs` base with `arch_prctl(ARCH_SET_GS)` or `wrgsbase`. `fork` and new threads keep the filter. A forked child also keeps the `gs` base.
+- Pages are 4 KiB on both sides. `ikernel` on arm64 uses 16 KiB guest pages (`vm::kPage`).
+- The memory manager. `vm::in_guest` accepts the low range (4 GiB to 96 GiB), the high range, and the range of the nano allocator of libmalloc at `0x600000000000` (32 GiB). The page bitmap of `vm.cpp` covers the low range only, so `vm::mark` ignores the high range.
+- Static programs. `proc.cpp` starts a program with `LC_UNIXTHREAD` at its own entry point, with no dyld and no shared cache. iDroid has no such path.
+- The time base. `mach_absolute_time` counts nanoseconds on x86_64 (`commpage.h`, timebase 1/1). libsystem computes it from the time stamp counter and the commpage. `commpage.cpp` measures the counter rate once at start, and `commpage::absolute_time` uses the same formula.
+- Fast system calls. The loader rewrites the `syscall` sites of libsystem_kernel and the cache dyld to jump to `idroid_fast_syscall_entry` (`entry.S`). The offsets in `entry.S` match `ThreadHost` and the bionic `ucontext_t`. `signals.h` asserts them. `APFELKERN_NO_FAST_SYSCALL=1` turns the rewrite off.
+- Host calls in the dispatch path are expensive. Each one passes the `seccomp` filter. Do not add one to `trap::dispatch`.
+- `execve`. `vm::reset_keeping` must not walk the kept cache ranges of the high range. The page bitmap ends at `kGuestHi`.
+- The page size answers. iDroid has the constant 16384 in some answers to the guest (`hw.pagesize`, `host_page_size`). Use `vm::kPage`. A guest that believes in 16 KiB pages unmaps its own memory.
+- The identity. `hw.machine` is `x86_64`, `hw.cputype` is 7. What a translated process reads on a real Mac is not recorded yet.
+- Signal frames. `signals.cpp` gives the guest the FXSAVE image (x87 and SSE). It keeps the upper halves of the AVX registers in its own part of the frame (`DarwinSigFrame.ymmh`) and restores them in `sigreturn`.
+- Guest assembly. Labels in `tests/guest/*.S` start with `L`. Other labels leave relocations that `mkmacho.py` does not resolve.
+- A dynamic host program does not work with the filter. Its libraries map above 4 GiB and its own system calls trap.
+
+## Facts about the tools
+
+- A pipe hides the exit status. `command | tail` returns the status of `tail`. Write the output to a file under `work/` and print the status.
+- `scripts/fetch-firmware.py` compares the stored (compressed) size of each ZIP member. The device tree is 43125 bytes stored and 43208 bytes after inflation.
+- The firmware is the universal Mac IPSW (macOS 27.2.1, 26B131). The image `141-12278-177.dmg` (`Cryptex1,RosettaOS` in the build manifest) holds the x86_64 cache and libraries. The image `141-12293-176.dmg.aea` (`Cryptex1,SystemOS`) holds arm64e code only.
+- The x86_64 cache is `dyld_shared_cache_x86_64` with six subcaches, 6.4 GB. `fwprep install -arch x86_64` unpacks it to `System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld` in the root and leaves out the `aot_shared_cache` files.
+- Always pass `-keep` to `fwprep install`. Without it, the command deletes the downloaded images.
+- A guest fault prints the registers and a backtrace. To read the code at a cache address, subtract the base of the subcache mapping (`--log load` prints them) and disassemble the file with `objdump -D -b binary -mi386:x86-64`.
+- The firmware download takes long (about 19 GB). The script resumes a `.part` file. Do not delete `work/firmware/`.
+- The cache rebase is not idempotent. `fwprep` writes `apfelkern-prepared` beside a prepared x86_64 cache and refuses a second run.
+- `gofmt -l` reports `macos.go`. That file comes from iDroid unchanged. Leave it.
+- Toybox, `adb` and the Android app gotchas of iDroid `AGENTS.md` do not apply here.
+- Read the iDroid sources in a local clone of the iDroid repository. Do not change that clone.
+- `scripts/build.sh` builds the window only. After a kernel change, run `scripts/build-kernel.sh`.
+- After `scripts/build-session.sh`, install the session program in the root with `fwprep intel -session` (see the commands).
+- The window and `scripts/boot.sh` use the same root and scratch folder. Run only one of them at a time.
+- The window reads the configuration of the user. In a test, set `XDG_CONFIG_HOME` to an empty folder, so that the test has the defaults and does not read or change the file of the user. `--kernel SCRIPT` with a script that writes its arguments to a file shows what the window gives the kernel.
+- Run all four test commands after a kernel change: `go test .` in `tools/fwprep`, `scripts/test-guest.sh`, `scripts/test-root.sh`, and `scripts/test-root.sh work/root-intel`.
+- Web requests use a generic client name and carry no name of the user or the project.
+
+## Where to read more
+
+| Task | Read |
+| --- | --- |
+| The order of the work, the to-do list, what to copy from iDroid | [PLAN.md](PLAN.md) |
+| How to debug the desktop, what the login needs, the known state of the picture | [docs/desktop-debugging.md](docs/desktop-debugging.md) |
+| How `ikernel` works, file by file | iDroid `docs/architecture.md` |
+| `ikernel` options (`--log`, `--probe`, `--scratch`) | iDroid `docs/development.md` |
+| The panel link and the other host links | iDroid `kernel/hostlink.h` |
+| How to compare a kernel behavior with real XNU | iDroid `tests/abi/README.md` |
+| License and clean-room policy | iDroid `CONTRIBUTING.md` |
+| The Mac firmware path of `fwprep` | iDroid `tools/fwprep/macos.go`, `install.go` |
+
+## Writing style
+
+Write documents, commit messages and user-visible text in plain English: short sentences, active voice, simple tenses.
+Use "make sure that" for check and verify. Use "configuration" for config and settings.
+Do not use bold text, semicolons or em-dashes in documents.

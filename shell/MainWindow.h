@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// The window: starts ikernel as a child process, shows its screen and its log.
+#pragma once
+#include <QMainWindow>
+#include <QProcess>
+#include <QStringList>
+#include <QTimer>
+
+class ClipboardShare;
+class PanelLink;
+class PanelView;
+class QAction;
+class QLabel;
+class QListWidget;
+class QPlainTextEdit;
+
+struct Options {
+  QString kernel;                              // path of the ikernel binary
+  QString root;                                // --root: the prepared firmware
+  QString scratch;                             // --scratch: the files of one boot
+  QString program = QStringLiteral("/sbin/launchd");
+  QString panel = QStringLiteral("1280x800");  // --panel
+  int refresh = 0;                             // --refresh, in Hz; 0: the default of ikernel
+  QStringList log;                             // --log categories
+  QString only;                                // --only: the programs that the trace covers
+  bool clipboard = true;                       // share the text of the clipboard with the guest
+  // What the program uses where the configuration of the user has no value, and whether the
+  // command line set a value for this run (the configuration then does not change it).
+  QString defaultRoot;
+  QString defaultPanel = QStringLiteral("1280x800");
+  bool rootFixed = false;
+  bool panelFixed = false;
+  quint16 port = 27042;                        // --panel-port
+  QStringList extra;                           // more ikernel options, before the program
+  QString grab;                                // test: save the first frame here and quit
+};
+
+class MainWindow : public QMainWindow {
+  Q_OBJECT
+ public:
+  explicit MainWindow(const Options& options);
+  ~MainWindow() override;
+  void startKernel();
+  void stopKernel();
+  void configure();
+  // Copies files of the host into the Desktop folder of the guest user.
+  void dropFiles(const QStringList& paths);
+
+ private:
+  void apply(const struct Configuration& configuration);
+  void log(const QString& line);
+  QList<qint64> guests() const;
+  void killGuests();
+  void updateProcesses();
+  void updateState();
+
+  Options options_;
+  QProcess process_;
+  ClipboardShare* clipboard_;
+  PanelLink* link_;
+  PanelView* view_;
+  QPlainTextEdit* log_;
+  QLabel* state_;
+  QListWidget* processes_;
+  QTimer* poll_;
+  QAction* start_;
+  QAction* stop_;
+  quint32 frames_ = 0;
+  int guestCount_ = 0;
+};

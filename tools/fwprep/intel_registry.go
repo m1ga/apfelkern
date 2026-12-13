@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Apfelkern: the IOKit registry and the identity of the root made from the Intel installer
+// (intel.go). An Intel Mac has no device tree in its firmware: the tree that macOS has in
+// the IODeviceTree plane is made by the boot loader from EFI. So the registry is written
+// here by hand, for one model, after buildMacRegistry (macos.go), which gives the services
+// that are not the processor's: IOResources, power, storage, input.
+//
+// The names of the nodes and properties are what macOS on an Intel Mac shows with
+// `ioreg -p IODeviceTree` and `ioreg -c IOPlatformExpertDevice`. The values are made up
+// where they name one machine (serial numbers, UUIDs, addresses).
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"unicode/utf16"
+)
+
+// The Intel Mac that the root is: the 13-inch MacBook Pro of 2020 with four ports. It is
+// in the list of macOS 26, and its only graphics processor is the Intel one.
+const (
+	intelModel   = "MacBookPro16,2"
+	intelBoardID = "Mac-5F9802EFE386AA28"
+	intelSerial  = "C02ILNX0IDRD"
+	intelUUID    = "6B0E3C9A-DAC0-4F2A-9C11-DAC000000086"
+)
+
+func dtString(s string) []byte { return append([]byte(s), 0) }
+
+// EFI hands text over as UTF-16.
+func dtUTF16(s string) []byte {
+	var b []byte
+	for _, u := range utf16.Encode([]rune(s + "\x00")) {
+		b = append(b, byte(u), byte(u>>8))
+	}
+	return b
+}
+
+func dtMake(name string, props []dtProp, children ...*dtNode) *dtNode {
+	return &dtNode{props: append([]dtProp{{name: "name", value: dtString(name)}}, props...), children: children}
+}
+
+// intelTree is the IODeviceTree plane of the Intel Mac, in the form buildMacRegistry reads.
+func intelTree() *dtNode {
+	uuid := []byte{0x6B, 0x0E, 0x3C, 0x9A, 0xDA, 0xC0, 0x4F, 0x2A, 0x9C, 0x11, 0xDA, 0xC0, 0x00, 0x00, 0x00, 0x86}
+	root := dtMake("device-tree", []dtProp{
+		{name: "model", value: dtString(intelModel)},
+		{name: "compatible", value: dtString(intelModel)},
+		{name: "board-id", value: dtString(intelBoardID)},
+		{name: "manufacturer", value: dtString("Apple Inc.")},
+		{name: "product-name", value: dtString(intelModel)},
+		{name: "version", value: dtString("1.0")},
+		{name: "system-type", value: []byte{2}}, // a portable
+		{name: "serial-number", value: dtString(intelSerial)},
+		{name: "IOPlatformSerialNumber", value: dtString(intelSerial)},
+		{name: "clock-frequency", value: u32(1000000000)},
+		{name: "#address-cells", value: u32(2)},
+		{name: "#size-cells", value: u32(2)},
+	},
+		dtMake("chosen", []dtProp{
+			{name: "boot-args", value: dtString("")},
+			{name: "boot-file", value: dtString("")},
+			{name: "booter-name", value: dtString("bootbase.efi")},
+			{name: "boot-uuid", value: dtString(macVolumeUUID("disk0s1s1"))},
+			{name: "machine-signature", value: u32(0)},
+		},
+			dtMake("memory-map", nil),
+		),
+		dtMake("efi", []dtProp{
+			{name: "firmware-abi", value: dtString("EFI64")},
+			{name: "firmware-vendor", value: dtUTF16("Apple")},
+			{name: "firmware-revision", value: u32(0x0001000A)},
+		},
+			dtMake("platform", []dtProp{
+				{name: "Model", value: dtUTF16(intelModel)},
+				{name: "SystemSerialNumber", value: dtUTF16(intelSerial)},
+				{name: "system-id", value: uuid},
+				{name: "FSBFrequency", value: u64(400000000)},
+				{name: "StartupPowerEvents", value: u64(0)},
+				{name: "InitialTSC", value: u64(0)},
+				{name: "DevicePathsSupported", value: u32(1)},
+			}),
+			dtMake("runtime-services", nil),
+			dtMake("kernel-compatibility", []dtProp{{name: "x86_64", value: u32(1)}}),
+		),
+		dtMake("options", []dtProp{
+			{name: "SystemAudioVolume", value: []byte{0x40}},
+			{name: "csr-active-config", value: u32(0)},
+			{name: "prev-lang:kbd", value: []byte("en-US:0")},
+			{name: "platform-uuid", value: uuid},
+		}),
+		dtMake("rom", []dtProp{
+			{name: "version", value: dtString("2075.100.3.0.3")},
+			{name: "vendor", value: dtString("Apple Inc.")},
+		}),
+	)
+	return root
+}
+
+// buildIntelRegistry is the registry of the Intel Mac.
+func buildIntelRegistry(kernVersion string) *regNode {
+	reg := buildMacRegistry(intelTree())
+	// The root: what the kernel says of itself.
+	reg.props.set("OSKernelCPUType", vU32(0x01000007))
+	reg.props.set("OSKernelCPUSubtype", vU32(3))
+	if kernVersion != "" {
+		reg.props.set("IOKitBuildVersion", vStr(kernVersion))
+	}
+	// The platform expert: an Intel Mac's has the model's name and the tree's own properties.
+	for _, n := range reg.children {
+		if n.class != "AppleARMPE" {
+			continue
+		}
+		n.name = intelModel
+		n.class = "IOPlatformExpertDevice"
+		n.chain = []string{"IOPlatformExpertDevice", "IOService", "IORegistryEntry", "OSObject"}
+		n.props = vDict{
+			{"IOPlatformSerialNumber", vStr(intelSerial)},
+			{"IOPlatformUUID", vStr(intelUUID)},
+			{"model", vData(dtString(intelModel))},
+			{"compatible", vData(dtString(intelModel))},
+			{"board-id", vData(dtString(intelBoardID))},
+			{"manufacturer", vData(dtString("Apple Inc."))},
+			{"product-name", vData(dtString(intelModel))},
+			{"version", vData(dtString("1.0"))},
+			{"system-type", vData([]byte{2})},
+			{"serial-number", vData(dtString(intelSerial))},
+			{"clock-frequency", vData(u32(1000000000))},
+			{"IOPolledInterface", vStr("")},
+			{"IOBusyInterest", vStr("IOCommand is not serializable")},
+		}
+		acpi := &regNode{
+			name: "AppleACPIPlatformExpert", class: "AppleACPIPlatformExpert",
+			chain:  []string{"AppleACPIPlatformExpert", "IOACPIPlatformExpert", "IOPlatformExpert", "IOService", "IORegistryEntry", "OSObject"},
+			planes: 1, id: 0x1000000f0,
+			props: vDict{
+				{"IOClass", vStr("AppleACPIPlatformExpert")},
+				{"IOProviderClass", vStr("IOPlatformExpertDevice")},
+				{"IONameMatch", vStr("ACPI")},
+			},
+		}
+		n.children = append(n.children, acpi, intelDisplay())
+	}
+	// The display wrangler: the service the window server finds the displays' power through.
+	for _, n := range reg.children {
+		if n.class == "IOResources" {
+			n.children = append(n.children, &regNode{
+				name: "IODisplayWrangler", class: "IODisplayWrangler",
+				chain:  []string{"IODisplayWrangler", "IOService", "IORegistryEntry", "OSObject"},
+				planes: 1, id: 0x1000000f1,
+				props: vDict{
+					{"IOClass", vStr("IODisplayWrangler")},
+					{"IOProviderClass", vStr("IOResources")},
+					{"IOGraphicsPrefsParameters", vDict{}},
+				},
+			})
+			// The service that tells the window server which graphics cards the Mac has.
+			n.children = append(n.children, &regNode{
+				name: "AppleGPUWrangler", class: "AppleGPUWrangler",
+				chain:  []string{"AppleGPUWrangler", "IOService", "IORegistryEntry", "OSObject"},
+				planes: 1, id: 0x1000000f2,
+				props: vDict{
+					{"IOClass", vStr("AppleGPUWrangler")},
+					{"IOProviderClass", vStr("IOResources")},
+					{"IOUserClientClass", vStr("AppleGPUWranglerClient")},
+				},
+			})
+		}
+	}
+	return reg
+}
+
+// The size of the screen in pixels, until ikernel takes it from --panel.
+const (
+	intelScreenWidth  = 1440
+	intelScreenHeight = 900
+)
+
+// intelDisplay is the display hardware: a graphics card that has only a frame buffer, with
+// no driver for its processor, as a virtual machine with a plain VGA card has. macOS draws
+// on such a card with the CPU. The classes are those of IOGraphicsFamily, which Apple
+// publishes: a PCI device, the frame buffer that the boot loader's picture gives
+// (IONDRVFramebuffer), the connection, the display.
+func intelDisplay() *regNode {
+	id := uint64(0x1000000e0)
+	next := func() uint64 { id++; return id - 1 }
+	display := &regNode{
+		name: "AppleDisplay", class: "AppleDisplay",
+		chain:  []string{"AppleDisplay", "IODisplay", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: next(),
+		props: vDict{
+			{"IOClass", vStr("AppleDisplay")},
+			{"IOProviderClass", vStr("IODisplayConnect")},
+			{"DisplayVendorID", vU32(0x756e6b6e)}, // 'unkn'
+			{"DisplayProductID", vU32(0x717)},
+			{"DisplaySerialNumber", vU32(0)},
+			{"IODisplayConnectFlags", vData(u32(0x800))}, // built in
+			{"IODisplayPrefsKey", vStr("IOService:/" + intelModel + "/PCI0@0/display@2/IONDRVFramebuffer/display0/AppleDisplay-756e6b6e-717")},
+			{"IOPowerManagement", vDict{{"CurrentPowerState", vNum(3)}, {"MaxPowerState", vNum(3)}}},
+		},
+	}
+	connect := &regNode{
+		name: "display0", class: "IODisplayConnect",
+		chain:  []string{"IODisplayConnect", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: next(), children: []*regNode{display},
+		props: vDict{{"IOProviderClass", vStr("IOFramebuffer")}},
+	}
+	framebuffer := &regNode{
+		name: "IONDRVFramebuffer", class: "IONDRVFramebuffer",
+		chain:  []string{"IONDRVFramebuffer", "IOFramebuffer", "IOGraphicsDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: next(), children: []*regNode{connect},
+		props: vDict{
+			{"IOClass", vStr("IONDRVFramebuffer")},
+			{"IOProviderClass", vStr("IOPCIDevice")},
+			{"IOUserClientClass", vStr("IOFramebufferUserClient")},
+			{"IOFBDependentID", vNum(0x1000000e3)},
+			{"IOFBDependentIndex", vNum(0)},
+			{"IOFramebufferOpenGLIndex", vNum(0)},
+			{"IOFBWidth", vU32(intelScreenWidth)},
+			{"IOFBHeight", vU32(intelScreenHeight)},
+			{"IOFBMemorySize", vNum(intelScreenWidth * intelScreenHeight * 4)},
+			{"IOFBCurrentPixelCount", vNum(intelScreenWidth * intelScreenHeight)},
+			{"IOFBCurrentPixelClock", vNum(106500000)},
+			{"IOFBUIScale", vData(u32(1))},
+			{"IOGeneralInterest", vStr("IOCommand is not serializable")},
+			{"IOPowerManagement", vDict{{"CurrentPowerState", vNum(2)}, {"MaxPowerState", vNum(2)}}},
+		},
+	}
+	card := &regNode{
+		name: "display", class: "IOPCIDevice",
+		chain:  []string{"IOPCIDevice", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: next(), children: []*regNode{framebuffer},
+		props: vDict{
+			{"name", vData(dtString("display"))},
+			{"device_type", vData(dtString("display"))},
+			{"vendor-id", vData(u32(0x1234))},
+			{"device-id", vData(u32(0x1111))},
+			{"class-code", vData(u32(0x030000))},
+			{"revision-id", vData(u32(2))},
+			{"AAPL,boot-display", vData(nil)},
+			{"built-in", vData([]byte{0})},
+			{"model", vData(dtString("Apfelkern frame buffer"))},
+			{"IOName", vStr("display")},
+			{"pcidebug", vStr("0:2:0")},
+		},
+	}
+	return &regNode{
+		name: "PCI0", class: "IOPCIBridge",
+		chain:  []string{"IOPCIBridge", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: next(), children: []*regNode{card},
+		props: vDict{{"IOClass", vStr("AppleACPIPCI")}},
+	}
+}
+
+var darwinVersion = regexp.MustCompile(`Darwin Kernel Version ([0-9]+\.[0-9]+\.[0-9]+): [ -~]*/RELEASE_X86_64`)
+
+// intelKernelVersion is what the XNU of the root says of itself: the text ikernel answers
+// kern.version with, and the release in it.
+func intelKernelVersion(root string) (version, release string) {
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/Kernels/kernel"))
+	if err != nil {
+		return "", ""
+	}
+	m := darwinVersion.FindSubmatch(b)
+	if m == nil {
+		return "", ""
+	}
+	return string(bytes.TrimRight(m[0], "\x00")), string(m[1])
+}
+
+// installIntelRegistry writes the registry and the identity of an Intel root.
+func installIntelRegistry(root string) error {
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	dt := intelTree()
+	if err := writeIdentity(dir, dt); err != nil {
+		return err
+	}
+	version, release := intelKernelVersion(root)
+	if version != "" {
+		// Apfelkern keys of the identity: the kernel the root was made for.
+		path := filepath.Join(dir, identityFile)
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		b = append(b, fmt.Sprintf("kern_version=%s\nos_release=%s\n", version, release)...)
+		if err := writeFileAtomic(path, b); err != nil {
+			return err
+		}
+	}
+	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistry(version)), stampFor(dt))
+}

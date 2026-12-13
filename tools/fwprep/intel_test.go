@@ -1,0 +1,341 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"io"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/blacktop/go-plist"
+	"github.com/ulikunitz/xz"
+)
+
+// aaHeader makes an archive entry header from its fields, each already encoded.
+func aaHeader(fields ...[]byte) []byte {
+	body := bytes.Join(fields, nil)
+	h := []byte("YAA1\x00\x00")
+	binary.LittleEndian.PutUint16(h[4:], uint16(6+len(body)))
+	return append(h, body...)
+}
+
+func aaByte(key string, v byte) []byte { return append([]byte(key+"1"), v) }
+
+func aaMode(v uint16) []byte {
+	return append([]byte("MOD2"), byte(v), byte(v>>8))
+}
+
+func aaPath(key, v string) []byte {
+	b := append([]byte(key+"P"), byte(len(v)), byte(len(v)>>8))
+	return append(b, v...)
+}
+
+func aaSize(key string, n uint32) []byte {
+	b := []byte(key + "B\x00\x00\x00\x00")
+	binary.LittleEndian.PutUint32(b[4:], n)
+	return b
+}
+
+// pbzxStream packs data into a pbzx stream, cut at the given size: the first chunk xz, the
+// others stored.
+func pbzxStream(t *testing.T, data []byte, chunk int) []byte {
+	t.Helper()
+	out := []byte("pbzx\x00\x00\x00\x00\x00\x80\x00\x00")
+	for i := 0; len(data) > 0; i++ {
+		n := min(chunk, len(data))
+		stored := data[:n]
+		if i == 0 {
+			var b bytes.Buffer
+			w, err := xz.NewWriter(&b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.Write(data[:n])
+			w.Close()
+			if b.Len() < n {
+				stored = b.Bytes()
+			}
+		}
+		var sizes [16]byte
+		binary.BigEndian.PutUint64(sizes[:], uint64(n))
+		binary.BigEndian.PutUint64(sizes[8:], uint64(len(stored)))
+		out = append(append(out, sizes[:]...), stored...)
+		data = data[n:]
+	}
+	return out
+}
+
+func TestPbzxAndArchive(t *testing.T) {
+	content := bytes.Repeat([]byte("the same line again and again\n"), 4000)
+	var archive []byte
+	archive = append(archive, aaHeader(aaByte("TYP", 'D'), aaPath("PAT", "usr"), aaMode(0o755))...)
+	archive = append(archive, aaHeader(aaByte("TYP", 'D'), aaPath("PAT", "usr/bin"), aaMode(0o555))...)
+	archive = append(archive, aaHeader(aaByte("TYP", 'F'), aaPath("PAT", "usr/bin/tool"), aaMode(0o755),
+		aaSize("XAT", 5), aaSize("DAT", uint32(len(content))))...)
+	archive = append(archive, "xattr"...)
+	archive = append(archive, content...)
+	archive = append(archive, aaHeader(aaByte("TYP", 'L'), aaPath("PAT", "usr/bin/link"), aaPath("LNK", "tool"))...)
+	archive = append(archive, aaHeader(aaByte("TYP", 'F'), aaPath("PAT", "skipped"), aaSize("DAT", 3))...)
+	archive = append(archive, "abc"...)
+
+	// Two pbzx streams, the archive cut between them in the middle of the file's data, as
+	// the payload.NNN files are.
+	cut := len(archive) / 2
+	first, err := newPbzxReader(bytes.NewReader(pbzxStream(t, archive[:cut], 30000)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := newPbzxReader(bytes.NewReader(pbzxStream(t, archive[cut:], 7000)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	keep := func(p string) bool { return p != "skipped" }
+	files, total, err := extractAA(io.MultiReader(first, second), dest, keep, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files != 1 || total != int64(len(content)) {
+		t.Fatalf("files %d bytes %d", files, total)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "usr/bin/tool"))
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("file content differs (%v)", err)
+	}
+	if st, _ := os.Stat(filepath.Join(dest, "usr/bin/tool")); st.Mode().Perm() != 0o755 {
+		t.Fatalf("file mode %v", st.Mode())
+	}
+	if link, err := os.Readlink(filepath.Join(dest, "usr/bin/link")); err != nil || link != "tool" {
+		t.Fatalf("link %q %v", link, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "skipped")); !os.IsNotExist(err) {
+		t.Fatal("the entry that keep refused was written")
+	}
+}
+
+func TestArchiveRefusesUnsafePath(t *testing.T) {
+	archive := aaHeader(aaByte("TYP", 'F'), aaPath("PAT", "../escape"), aaSize("DAT", 1))
+	archive = append(archive, 'x')
+	if _, _, err := extractAA(bytes.NewReader(archive), t.TempDir(), nil, nil); err == nil {
+		t.Fatal("an entry with .. in its path was accepted")
+	}
+}
+
+func TestPbzxBadHeader(t *testing.T) {
+	if _, err := newPbzxReader(bytes.NewReader([]byte("notpbzx00000"))); err == nil {
+		t.Fatal("a stream with another magic was accepted")
+	}
+	// A chunk that says it is larger stored than decoded.
+	bad := []byte("pbzx\x00\x00\x00\x00\x00\x80\x00\x00")
+	bad = append(bad, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 'a', 'b')
+	r, err := newPbzxReader(bytes.NewReader(bad))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadAll(r); err == nil {
+		t.Fatal("a bad chunk header was accepted")
+	}
+}
+
+func TestIntelRegistry(t *testing.T) {
+	reg := buildIntelRegistry("Darwin Kernel Version 25.6.0: test/RELEASE_X86_64")
+	if v, _ := reg.props.get("OSKernelCPUType"); v != vU32(0x01000007) {
+		t.Fatalf("OSKernelCPUType %v", v)
+	}
+	var classes = map[string]int{}
+	var bsd = map[string]bool{}
+	var walk func(n *regNode)
+	walk = func(n *regNode) {
+		classes[n.class]++
+		if v, _ := n.props.get("BSD Name"); v != nil {
+			bsd[string(v.(vStr))] = true
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(reg)
+	if classes["IOPlatformExpertDevice"] != 1 || classes["AppleARMPE"] != 0 || classes["AppleACPIPlatformExpert"] != 1 {
+		t.Fatalf("platform classes %v", classes)
+	}
+	// What launchd's first boot task mounts by.
+	for _, name := range []string{"disk0", "disk0s1", "disk0s1s1", "disk0s1s2", "disk0s1s4"} {
+		if !bsd[name] {
+			t.Fatalf("no %s in the registry", name)
+		}
+	}
+	// It serializes to what ikernel reads.
+	if len(serializeRegistry(nodeValue(reg))) < 1000 {
+		t.Fatal("the registry is too small")
+	}
+}
+
+// A new Finder window shows the home folder, and a target that the user chose stays.
+func TestSeedFinderNewWindowTarget(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "Users", intelSessionUser, "Library/Preferences/com.apple.finder.plist")
+	read := func() map[string]any {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefs := map[string]any{}
+		if _, err := plist.Unmarshal(raw, &prefs); err != nil {
+			t.Fatal(err)
+		}
+		return prefs
+	}
+	if err := seedFinderNewWindowTarget(root); err != nil {
+		t.Fatal(err)
+	}
+	if got := read()["NewWindowTarget"]; got != "PfHm" {
+		t.Fatalf("NewWindowTarget = %v, want PfHm", got)
+	}
+	raw, err := plist.Marshal(map[string]any{"NewWindowTarget": "PfDe", "Other": "kept"}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedFinderNewWindowTarget(root); err != nil {
+		t.Fatal(err)
+	}
+	prefs := read()
+	if prefs["NewWindowTarget"] != "PfDe" || prefs["Other"] != "kept" {
+		t.Fatalf("the user's choice changed: %v", prefs)
+	}
+}
+
+// The wallpaper becomes a picture file when the store is missing or holds the default
+// choice, and a choice of the user stays.
+func TestSeedStillWallpaper(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "Users", intelSessionUser, "Library/Application Support/com.apple.wallpaper/Store/Index.plist")
+	read := func() map[string]any {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := map[string]any{}
+		if _, err := plist.Unmarshal(raw, &store); err != nil {
+			t.Fatal(err)
+		}
+		return store
+	}
+	write := func(provider string) {
+		raw, err := plist.Marshal(map[string]any{"AllSpacesAndDisplays": map[string]any{"Linked": map[string]any{
+			"Content": map[string]any{"Choices": []any{map[string]any{"Provider": provider}}}}}}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No picture in the root: nothing is written.
+	if err := seedStillWallpaper(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("a store was written for a root without the picture")
+	}
+	picture := filepath.Join(root, intelWallpaperPicture)
+	if err := os.MkdirAll(filepath.Dir(picture), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(picture, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, start := range []string{"", "default"} {
+		os.Remove(path)
+		if start != "" {
+			write(start)
+		}
+		if err := seedStillWallpaper(root); err != nil {
+			t.Fatal(err)
+		}
+		store := read()
+		if got := wallpaperProvider(store); got != "com.apple.wallpaper.choice.image" {
+			t.Fatalf("from %q: provider %q", start, got)
+		}
+		choice := store["AllSpacesAndDisplays"].(map[string]any)["Linked"].(map[string]any)["Content"].(map[string]any)["Choices"].([]any)[0].(map[string]any)
+		configuration := map[string]any{}
+		if _, err := plist.Unmarshal(choice["Configuration"].([]byte), &configuration); err != nil {
+			t.Fatal(err)
+		}
+		want := "file:///System/Library/Desktop%20Pictures/Sonoma.heic"
+		if got := configuration["url"].(map[string]any)["relative"]; got != want {
+			t.Fatalf("picture %v, want %v", got, want)
+		}
+	}
+	write("com.apple.wallpaper.choice.sequoia")
+	if err := seedStillWallpaper(root); err != nil {
+		t.Fatal(err)
+	}
+	if got := wallpaperProvider(read()); got != "com.apple.wallpaper.choice.sequoia" {
+		t.Fatalf("the user's choice changed to %q", got)
+	}
+}
+
+// The plug-in of missing hardware leaves the folder that coreaudiod loads, the others stay,
+// and a second run changes nothing.
+func TestDisableMissingIntelHardware(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"BTAudioHALPlugin.driver", "MacAudio.driver"} {
+		if err := os.MkdirAll(filepath.Join(root, intelAudioPlugIns, name, "Contents"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for run := 0; run < 2; run++ {
+		if err := disableMissingIntelHardware(root); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, intelAudioPlugIns, "BTAudioHALPlugin.driver")); err == nil {
+			t.Fatal("the Bluetooth plug-in is still in the folder")
+		}
+		if _, err := os.Stat(filepath.Join(root, intelAudioPlugInsDisabled, "BTAudioHALPlugin.driver", "Contents")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(root, intelAudioPlugIns, "MacAudio.driver")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The desktop job of iDroid leaves the job cache and the root, and other jobs stay.
+func TestRemoveIDroidDesktopJob(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{idroidDesktopJob, idroidDesktopFolder + "/desktop-init.rb", idroidDesktopFolder + "/wallpaper.jpg"} {
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := "/System/Library/LaunchAgents/com.apple.Finder.plist"
+	cache := map[string]any{"LaunchAgents": map[string]any{idroidDesktopJob: map[string]any{}, other: map[string]any{}}}
+	for run := 0; run < 2; run++ {
+		if err := removeIDroidDesktopJob(root, cache); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agents := cache["LaunchAgents"].(map[string]any)
+	if _, ok := agents[idroidDesktopJob]; ok {
+		t.Fatal("the job is still in the cache")
+	}
+	if _, ok := agents[other]; !ok {
+		t.Fatal("another job left the cache")
+	}
+	if _, err := os.Stat(filepath.Join(root, idroidDesktopFolder)); err == nil {
+		t.Fatal("the folder of the job is still in the root")
+	}
+}

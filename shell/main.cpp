@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// apfelkern: the desktop window of Apfelkern. It starts ikernel and shows the guest's screen.
+#include <QApplication>
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFileInfo>
+#include <QSocketNotifier>
+#include <QTimer>
+
+#include <signal.h>
+#include <unistd.h>
+
+#include "Configuration.h"
+#include "ConfigurationDialog.h"
+#include "MainWindow.h"
+
+int main(int argc, char** argv) {
+  QApplication app(argc, argv);
+  QApplication::setOrganizationName(QStringLiteral("Apfelkern"));
+  QApplication::setApplicationName(QStringLiteral("Apfelkern"));
+  QApplication::setDesktopFileName(QStringLiteral("apfelkern"));
+
+  QCommandLineParser parser;
+  parser.setApplicationDescription(QStringLiteral("Starts ikernel and shows the guest's screen."));
+  parser.addHelpOption();
+  parser.addOptions({
+      {QStringLiteral("kernel"), QStringLiteral("The ikernel binary. Default: build/kernel/ikernel, else ikernel-stub beside this program."), QStringLiteral("path")},
+      {QStringLiteral("root"), QStringLiteral("The prepared firmware root (ikernel --root). Default: work/root-intel of the project."), QStringLiteral("dir")},
+      {QStringLiteral("scratch"), QStringLiteral("The directory for the files of one boot (ikernel --scratch). Default: work/boot of the project."), QStringLiteral("dir")},
+      {QStringLiteral("panel"), QStringLiteral("The size of the guest's screen, WxH. Default: 1280x800."), QStringLiteral("size")},
+      {QStringLiteral("port"), QStringLiteral("The TCP port of the panel link. Default: 27042."), QStringLiteral("port")},
+      {QStringLiteral("kernel-arg"), QStringLiteral("One more ikernel argument (repeat for more)."), QStringLiteral("arg")},
+      {QStringLiteral("no-start"), QStringLiteral("Do not start the kernel when the window opens.")},
+      {QStringLiteral("grab"), QStringLiteral("Test: save the window with its first frame to this file and quit."), QStringLiteral("file")},
+      {QStringLiteral("test-drop"), QStringLiteral("Test: one second after the start, copy this file into the system as a drop on the window does (repeat for more)."), QStringLiteral("file")},
+      {QStringLiteral("grab-configuration"), QStringLiteral("Test: save a picture of the configuration dialog to this file and quit."), QStringLiteral("file")},
+  });
+  parser.addPositionalArgument(QStringLiteral("program"), QStringLiteral("The first guest program. Default: /sbin/launchd."));
+  parser.process(app);
+
+  Options o;
+  const QDir bin(QCoreApplication::applicationDirPath());
+  o.kernel = parser.value(QStringLiteral("kernel"));
+  // The program is build/bin/apfelkern of the project: the kernel and the root have their places there.
+  const QString built = QDir::cleanPath(bin.filePath(QStringLiteral("../kernel/ikernel")));
+  const QString project = QDir::cleanPath(bin.filePath(QStringLiteral("../..")));
+  const bool real = o.kernel.isEmpty() ? QFileInfo::exists(built) : !o.kernel.endsWith(QStringLiteral("ikernel-stub"));
+  if (o.kernel.isEmpty()) o.kernel = real ? built : bin.filePath(QStringLiteral("ikernel-stub"));
+  // A value comes from the command line, else from the configuration of the user, else it is
+  // the default of the program.
+  const Configuration stored = Configuration::load();
+  o.scratch = parser.value(QStringLiteral("scratch"));
+  if (real) {
+    const QString root = project + QStringLiteral("/work/root-intel");
+    if (QFileInfo::exists(root + QStringLiteral("/sbin/launchd"))) o.defaultRoot = root;
+    if (o.scratch.isEmpty()) o.scratch = project + QStringLiteral("/work/boot");
+  }
+  o.rootFixed = parser.isSet(QStringLiteral("root"));
+  o.root = o.rootFixed ? parser.value(QStringLiteral("root")) : stored.root.isEmpty() ? o.defaultRoot : stored.root;
+  o.panelFixed = parser.isSet(QStringLiteral("panel"));
+  o.panel = o.panelFixed ? parser.value(QStringLiteral("panel")) : stored.panel.isEmpty() ? o.defaultPanel : stored.panel;
+  o.refresh = stored.refresh;
+  o.log = stored.log;
+  o.only = stored.only;
+  o.clipboard = stored.clipboard;
+  if (parser.isSet(QStringLiteral("port"))) o.port = parser.value(QStringLiteral("port")).toUShort();
+  o.extra = parser.values(QStringLiteral("kernel-arg"));
+  o.grab = parser.value(QStringLiteral("grab"));
+  if (!parser.positionalArguments().isEmpty()) o.program = parser.positionalArguments().first();
+
+  // Ctrl-C and a closed terminal end the program as a closed window does, so that the window
+  // stops the kernel and the guest processes. The handler only writes to a pipe.
+  static int wake[2];
+  if (pipe(wake) == 0) {
+    auto* notifier = new QSocketNotifier(wake[0], QSocketNotifier::Read, &app);
+    QObject::connect(notifier, &QSocketNotifier::activated, &app, [] { QApplication::closeAllWindows(); });
+    struct sigaction action = {};
+    action.sa_handler = [](int) { char c = 1; (void)!write(wake[1], &c, 1); };
+    for (int sig : {SIGINT, SIGTERM, SIGHUP}) sigaction(sig, &action, nullptr);
+  }
+
+  if (parser.isSet(QStringLiteral("grab-configuration"))) {
+    ConfigurationDialog dialog(stored, o.defaultRoot, o.defaultPanel);
+    dialog.show();
+    const QString file = parser.value(QStringLiteral("grab-configuration"));
+    QTimer::singleShot(200, &dialog, [&dialog, file] {
+      dialog.grab().save(file);
+      QApplication::quit();
+    });
+    return app.exec();
+  }
+
+  MainWindow window(o);
+  window.resize(1100, 860);
+  window.show();
+  if (!parser.isSet(QStringLiteral("no-start"))) window.startKernel();
+  const QStringList drops = parser.values(QStringLiteral("test-drop"));
+  if (!drops.isEmpty()) QTimer::singleShot(1000, &window, [&window, drops] { window.dropFiles(drops); });
+  return app.exec();
+}
