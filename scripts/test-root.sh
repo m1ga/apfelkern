@@ -35,6 +35,7 @@ check "child 7"     /bin/zsh -c '(exit 7); echo "child $?"'
 check "got usr1"    /bin/zsh -c 'trap "echo got usr1" USR1; kill -USR1 $$'
 check "done"        /bin/bash -c 'for i in 1 2 3; do (true) & done; wait; echo done'
 check "perl 42"     /usr/bin/perl -e 'print "perl ", 6*7, "\n"'
+check "/bin/ls"     /usr/bin/env /usr/bin/command -v ls   # a "#!" script: the kernel starts /bin/sh
 check "79999600010" /usr/bin/ruby -e 't=(1..4).map{|i| Thread.new{ s=0; 200000.times{|k| s+=k}; s+i }}; puts t.map(&:value).sum'
 check "alarm after" /usr/bin/perl -e '$SIG{ALRM}=sub{print "alarm "}; alarm 1; select(undef,undef,undef,1.5); print "after\n"'
 check "n=8"         /usr/bin/perl -e 'use Time::HiRes qw(setitimer ITIMER_REAL); $SIG{ALRM}=sub{$n++}; setitimer(ITIMER_REAL,0.1,0.1); for(1..8){select(undef,undef,undef,0.1)}; setitimer(ITIMER_REAL,0); print "n=$n\n"'

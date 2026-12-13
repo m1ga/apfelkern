@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"testing"
 
 	"github.com/blacktop/go-plist"
@@ -147,11 +148,15 @@ func TestIntelRegistry(t *testing.T) {
 	}
 	var classes = map[string]int{}
 	var bsd = map[string]bool{}
+	var group = map[string]value{}
 	var walk func(n *regNode)
 	walk = func(n *regNode) {
 		classes[n.class]++
 		if v, _ := n.props.get("BSD Name"); v != nil {
 			bsd[string(v.(vStr))] = true
+			if g, _ := n.props.get("VolGroupUUID"); g != nil {
+				group[string(v.(vStr))] = g
+			}
 		}
 		for _, c := range n.children {
 			walk(c)
@@ -166,6 +171,43 @@ func TestIntelRegistry(t *testing.T) {
 		if !bsd[name] {
 			t.Fatalf("no %s in the registry", name)
 		}
+	}
+	// The System volume and the Data volume are one group, and no other volume is in it.
+	if len(group) != 2 || group["disk0s1s1"] == nil || group["disk0s1s1"] != group["disk0s1s2"] {
+		t.Fatalf("volume group %v", group)
+	}
+	// Each medium has what diskarbitrationd needs: the properties, an icon and a drive.
+	var media int
+	var check func(n *regNode, drive, icon bool)
+	check = func(n *regNode, drive, icon bool) {
+		for _, c := range n.chain {
+			drive = drive || c == "IOBlockStorageDevice"
+		}
+		if v, _ := n.props.get("IOMediaIcon"); v != nil {
+			icon = true
+		}
+		if name, _ := n.props.get("BSD Name"); name != nil && len(n.chain) > 0 && n.chain[0] != "AppleAPFSContainer" {
+			media++
+			for _, k := range []string{"BSD Major", "BSD Minor", "BSD Unit", "Content", "Ejectable", "Leaf",
+				"Preferred Block Size", "Removable", "Size", "Whole", "Writable"} {
+				if v, _ := n.props.get(k); v == nil {
+					t.Errorf("%v has no %s", name, k)
+				}
+			}
+			if id, _ := n.props.get("UUID"); id != nil && !uuidForm.MatchString(string(id.(vStr))) {
+				t.Errorf("%v: UUID %v", name, id)
+			}
+			if !drive || !icon {
+				t.Errorf("%v: drive %v, icon %v", name, drive, icon)
+			}
+		}
+		for _, c := range n.children {
+			check(c, drive, icon)
+		}
+	}
+	check(reg, false, false)
+	if media < 10 {
+		t.Fatalf("%d media", media)
 	}
 	// It serializes to what ikernel reads.
 	if len(serializeRegistry(nodeValue(reg))) < 1000 {
@@ -339,3 +381,5 @@ func TestRemoveIDroidDesktopJob(t *testing.T) {
 		t.Fatal("the folder of the job is still in the root")
 	}
 }
+
+var uuidForm = regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$`)

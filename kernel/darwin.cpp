@@ -188,6 +188,16 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
   auto pfx = [&](const char* s, size_t len) {
     return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
   };
+  // Apfelkern: a firmlink is a folder of the system volume that is on the Data volume, so
+  // it takes writes. The list is /usr/share/firmlinks of macOS 26, the entries under the
+  // sealed folders. The installer of macOS writes to the one in CoreTypes.bundle.
+  static constexpr const char* kFirmlinks[] = {
+      "/System/Library/Caches", "/System/Library/Assets", "/System/Library/PreinstalledAssets",
+      "/System/Library/AssetsV2", "/System/Library/PreinstalledAssetsV2",
+      "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library", "/System/Library/Speech",
+      "/usr/local", "/usr/libexec/cups", "/usr/share/snmp"};
+  for (const char* f : kFirmlinks)
+    if (pfx(f, strlen(f))) return false;
   return (pfx("/System", 7) && !pfx("/System/Volumes/Data", 20)) ||
          pfx("/usr", 4) || pfx("/bin", 4) || pfx("/sbin", 5);
 }

@@ -34,7 +34,7 @@ Read [docs/desktop-debugging.md](docs/desktop-debugging.md) before you continue 
 | `kernel/` (`ikernel`) | `scripts/test-guest.sh` (8 static programs) and `scripts/test-root.sh` (20 firmware commands, on both roots) pass. |
 | `guest/session/` (`apfelkern-session`) | Works. It replaces `loginwindow`, opens the user session and starts the Dock and the Finder. `fwprep` installs it under the name `loginwindow`, because `WindowServer` asks for this name. |
 | Keys, wheel, right mouse button | Work with scripted input (`scripts/dev/input.py`). Not tested in the real window. |
-| Debug probes, `thread_get_state` | Written, not reached by a test. |
+| `thread_get_state` | Written, not reached by a test. |
 | AVX machine context for the guest | Not written. |
 
 ## Rules that do not change
@@ -138,6 +138,11 @@ The `seccomp` filter depends on this fact: it traps a system call by the address
 - The shared folder. `ikernel --share HOSTDIR GUESTPATH` makes one folder of the host a folder of the guest. `path::resolve` maps the guest path to the host folder, and `path::to_guest` maps a host path back. Use `path::to_guest` and not a comparison with `path::root()`, because a file of the shared folder is not under the root. Its files belong to the user 501.
 - Storage classes. macOS protects some folders, and each has a storage class (a name for the programs that can write to it). `fwprep intel` reads the classes from `System/Library/Sandbox/rootless.conf` of the root and writes each one into the attribute `user.com.apple.rootless` of the host folder. `rootless.cpp` answers the question of a daemon from that attribute. `xpcroleaccountd` needs the class `RoleAccountStaging`, or no XPC service with a role account starts. Run `fwprep intel -registry` on a root that an older `fwprep` made.
 - Exec in place. `xpcproxy` starts each XPC service with `posix_spawn` and the flag `POSIX_SPAWN_SETEXEC`. `proc.cpp` forgets the work threads of the old program there, as `execve` does. The other threads of the old program are not stopped.
+- Scripts. `proc.cpp` starts a file that begins with `#!` through its interpreter, as XNU does (`kernel/arch/x86_64/script.cpp`). The installer of macOS runs the scripts of a package this way.
+- The volume group. The System volume and the Data volume have the same `VolGroupUUID` in the registry. The installer of macOS reads it and then puts the system files of a package under `/Library/Apple`. Without it, the installer moves them into `/System` and gets `EROFS`.
+- Firmlinks. Some folders under `/System` and `/usr` are on the Data volume of a Mac (`/usr/share/firmlinks`). `d::is_macos_sealed_guest_path` lets a program write to them.
+- Disk Arbitration. `diskarbitrationd` drops a medium that lacks one of 12 properties, an `IOMediaIcon`, a valid `UUID`, or a parent of the class `IOBlockStorageDevice`. `completeMedia` and `addDiskDevice` in `intel_registry.go` give the registry these parts. A program that gets no description of its volume can stop at its start, as Xcode does.
+- Debug probes. `--probe ADDR:HITS` with `--only NAME` and `--probe-after 60` prints the registers when a program reaches an address. This works on x86_64.
 - Static programs. `proc.cpp` starts a program with `LC_UNIXTHREAD` at its own entry point, with no dyld and no shared cache. iDroid has no such path.
 - The time of day. `commpage.cpp` writes one time stamp for `gettimeofday` when a process starts, and the stamp has no end. The guest computes the time from it with no system call. A step of the host clock does not reach a process that runs.
 - The time base. `mach_absolute_time` counts nanoseconds on x86_64 (`commpage.h`, timebase 1/1). libsystem computes it from the time stamp counter and the commpage. `commpage.cpp` measures the counter rate once at start, and `commpage::absolute_time` uses the same formula.

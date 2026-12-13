@@ -17,6 +17,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -65,7 +67,7 @@ func intelTree() *dtNode {
 			{name: "boot-args", value: dtString("")},
 			{name: "boot-file", value: dtString("")},
 			{name: "booter-name", value: dtString("bootbase.efi")},
-			{name: "boot-uuid", value: dtString(macVolumeUUID("disk0s1s1"))},
+			{name: "boot-uuid", value: dtString(validUUID(macVolumeUUID("disk0s1s1")))},
 			{name: "machine-signature", value: u32(0)},
 		},
 			dtMake("memory-map", nil),
@@ -171,7 +173,125 @@ func buildIntelRegistry(kernVersion string) *regNode {
 			})
 		}
 	}
+	addVolumeGroup(reg)
+	nextMinor := uint64(64)
+	completeMedia(reg, &nextMinor)
+	addDiskDevice(reg)
 	return reg
+}
+
+// addVolumeGroup gives the System volume and the Data volume the property VolGroupUUID.
+// The two volumes of a Mac are one group: the System volume is read-only, and the Data
+// volume holds what changes. The installer of macOS (PackageKit) reads the property of the
+// System volume. With it, the installer puts the system files of a package under
+// /Library/Apple of the Data volume. Without it, the installer moves them into /System,
+// and ikernel refuses that as a Mac does.
+func addVolumeGroup(n *regNode) {
+	if n.class == "AppleAPFSVolume" {
+		if bsd, _ := n.props.get("BSD Name"); bsd == value(vStr("disk0s1s1")) || bsd == value(vStr("disk0s1s2")) {
+			n.props.set("VolGroupUUID", vStr(validUUID(macVolumeUUID("group"))))
+		}
+	}
+	for _, c := range n.children {
+		addVolumeGroup(c)
+	}
+}
+
+// The registry of the Mac firmware path has the media of the disk, but not what
+// diskarbitrationd needs to accept a medium. It reads these properties of each medium and
+// drops a medium that lacks one: BSD Name, BSD Major, BSD Minor, BSD Unit, Content,
+// Ejectable, Leaf, Preferred Block Size, Removable, Size, Whole and Writable. It also
+// needs the property IOMediaIcon on the medium or on a parent, and a parent of the class
+// IOBlockStorageDevice. If the medium has the property UUID, the value must be a UUID. With no medium, DADiskCopyDescription gives a program nothing for
+// its volume. Xcode does not test for that and stops at its start.
+
+// validUUID makes a volume identifier of macVolumeUUID a UUID. That function gives the
+// first group 12 digits, and a UUID has 8 there. diskarbitrationd drops a medium with a
+// UUID that it cannot read. The 4 extra digits move to the second group.
+func validUUID(id string) string {
+	if m := longUUID.FindStringSubmatch(id); m != nil {
+		return m[2] + "-" + m[1] + m[3]
+	}
+	return id
+}
+
+var longUUID = regexp.MustCompile(`^([0-9A-F]{4})([0-9A-F]{8})-0000(-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12})$`)
+
+// completeMedia gives each medium the properties that it lacks. BSD Unit is the number of
+// the disk, which is the number in the BSD name ("disk0s1s2" is of disk 0).
+func completeMedia(n *regNode, nextMinor *uint64) {
+	isMedium := false
+	for _, c := range n.chain {
+		isMedium = isMedium || c == "IOMedia"
+	}
+	if v, _ := n.props.get("BSD Name"); v != nil && isMedium {
+		digits := strings.TrimPrefix(string(v.(vStr)), "disk")
+		if i := strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }); i >= 0 {
+			digits = digits[:i]
+		}
+		if id, _ := n.props.get("UUID"); id != nil {
+			n.props.set("UUID", vStr(validUUID(string(id.(vStr)))))
+		}
+		unit, _ := strconv.ParseUint(digits, 10, 32)
+		n.props.set("BSD Unit", vNum(unit))
+		defaults := vDict{
+			{"BSD Major", vNum(1)}, {"Content", vStr("")}, {"Ejectable", vBool(false)},
+			{"Leaf", vBool(len(n.children) == 0)}, {"Preferred Block Size", vNum(4096)},
+			{"Removable", vBool(false)}, {"Size", vNum(4 << 30)}, {"Whole", vBool(false)},
+			{"Writable", vBool(true)},
+		}
+		for _, d := range defaults {
+			if have, _ := n.props.get(d.k); have == nil {
+				n.props.set(d.k, d.v)
+			}
+		}
+		if have, _ := n.props.get("BSD Minor"); have == nil {
+			n.props.set("BSD Minor", vNum(*nextMinor))
+			*nextMinor++
+		}
+	}
+	for _, c := range n.children {
+		completeMedia(c, nextMinor)
+	}
+}
+
+// addDiskDevice puts the drive and its driver above the medium of the whole disk, as the
+// registry of a Mac has them. The drive has the icon and the facts of the connection.
+func addDiskDevice(n *regNode) bool {
+	for i, c := range n.children {
+		if bsd, _ := c.props.get("BSD Name"); c.class == "IOMedia" && bsd == value(vStr("disk0")) {
+			driver := &regNode{
+				name: "IOBlockStorageDriver", class: "IOBlockStorageDriver",
+				chain:  []string{"IOBlockStorageDriver", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+				planes: 1, id: 0x1000000f4, children: []*regNode{c},
+			}
+			n.children[i] = &regNode{
+				name: "IONVMeBlockStorageDevice", class: "IONVMeBlockStorageDevice",
+				chain:  []string{"IONVMeBlockStorageDevice", "IOBlockStorageDevice", "IOService", "IORegistryEntry", "OSObject"},
+				planes: 1, id: 0x1000000f3,
+				props: vDict{
+					{"IOMediaIcon", vDict{
+						{"CFBundleIdentifier", vStr("com.apple.iokit.IOStorageFamily")},
+						{"IOBundleResourceFile", vStr("Internal.icns")},
+					}},
+					{"Protocol Characteristics", vDict{
+						{"Physical Interconnect", vStr("PCI-Express")},
+						{"Physical Interconnect Location", vStr("Internal")},
+					}},
+					{"Device Characteristics", vDict{
+						{"Medium Type", vStr("Solid State")},
+						{"Product Name", vStr("APPLE SSD")},
+					}},
+				},
+				children: []*regNode{driver},
+			}
+			return true
+		}
+		if addDiskDevice(c) {
+			return true
+		}
+	}
+	return false
 }
 
 // The size of the screen in pixels, until ikernel takes it from --panel.

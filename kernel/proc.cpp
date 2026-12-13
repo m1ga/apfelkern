@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "script.h"  // Apfelkern
 #include "proc.h"
 
 #include "battery.h"
@@ -612,6 +613,20 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Apfelkern
+  // Apfelkern: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
+  // a program: XNU does not start a script for a script.
+  apfelkern::ScriptLine script_line;
+  const char* script_path = nullptr;
+  if (int r = apfelkern::read_script_line(hpath, &script_line)) {
+    if (r != 1) return trap::Sys::fail(r);
+    script_path = gpath;
+    gpath = script_line.word[0];
+    if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+    if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+    if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);
+    apfelkern::ScriptLine nested;
+    if (apfelkern::read_script_line(hpath, &nested)) return trap::Sys::fail(8 /*ENOEXEC*/);
+  }
 
   short flags = 0;
   uint64_t fa = 0, pa = 0;
@@ -706,6 +721,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   char** argv = copy_strings(a[3]);
+  if (script_path) argv = apfelkern::script_argv(argv, script_line, script_path);  // Apfelkern
   const char* added[17];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[4], added, nadded);
@@ -999,9 +1015,24 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Apfelkern
+  // Apfelkern: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
+  // a program: XNU does not start a script for a script.
+  apfelkern::ScriptLine script_line;
+  const char* script_path = nullptr;
+  if (int r = apfelkern::read_script_line(hpath, &script_line)) {
+    if (r != 1) return trap::Sys::fail(r);
+    script_path = gpath;
+    gpath = script_line.word[0];
+    if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+    if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+    if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);
+    apfelkern::ScriptLine nested;
+    if (apfelkern::read_script_line(hpath, &nested)) return trap::Sys::fail(8 /*ENOEXEC*/);
+  }
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   char** argv = copy_strings(a[1]);
+  if (script_path) argv = apfelkern::script_argv(argv, script_line, script_path);  // Apfelkern
   const char* added[17];
   const int nadded = guest_env(gpath, added);
   char** envp = copy_strings(a[2], added, nadded);

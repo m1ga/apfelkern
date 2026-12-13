@@ -2643,7 +2643,14 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
-        if (start >= 0) {
+        // Apfelkern: option 2 (kIORegistryIterateParents, IOKitKeys.h) walks up. iDroid walks
+        // the children for it, and diskarbitrationd then finds no drive above a medium.
+        if (start >= 0 && rq.id == 2833 && (options & 2)) {
+          for (int up = g_nodes[start].parent; up >= 0; up = g_nodes[up].parent) {
+            items.push_back(up);
+            if (!(options & 1)) break;
+          }
+        } else if (start >= 0) {
           std::vector<int> stack = children_in(start, bit);
           while (!stack.empty()) {
             int c = stack.front();
