@@ -332,6 +332,50 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   return Sys::ok();
 }
 
+#ifdef __x86_64__
+// Apfelkern: KERN_PROC with a list selector (KERN_PROC_ALL 0, KERN_PROC_PGRP 2,
+// KERN_PROC_SESSION 3, KERN_PROC_TTY 4, KERN_PROC_UID 5, KERN_PROC_RUID 6): one record for
+// each process, as kern_proc_pid writes it. The ps command reads the process list this way,
+// and Titanium runs "ps -ef" to find the simulator. The selectors 3 and 4 give all
+// processes, because the kernel keeps no session and no terminal of a process.
+Sys kern_proc_list(int which, int32_t arg, bool has_arg, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
+  constexpr uint64_t kSize = 648;
+  static thread_local int32_t pids[proc::kMaxProcs];
+  const int count = proc::guest_pids(pids);
+  uint64_t cap = 0;
+  if (oldp && !copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+  uint64_t len = 0;
+  bool full = false;
+  for (int i = 0; i < count; ++i) {
+    proc::Info info;
+    if (!proc::info_of_pid(pids[i], &info)) continue;
+    if (has_arg && which == 5 && info.cred.euid != static_cast<uint32_t>(arg)) continue;
+    if (has_arg && which == 6 && info.cred.ruid != static_cast<uint32_t>(arg)) continue;
+    if (has_arg && which == 2 && proc::pgid_of(pids[i]) != static_cast<uint32_t>(arg)) continue;
+    if (!oldp) {
+      len += kSize;
+      continue;
+    }
+    if (len + kSize > cap) {
+      full = true;
+      break;
+    }
+    uint64_t one = kSize;
+    // kern_proc_pid reads the room from a guest address, so the record goes through a
+    // length word that the caller owns: the length pointer of this call.
+    if (!copy_out(oldlenp, &one, sizeof one)) return Sys::fail(d::EFAULT_);
+    const Sys r = kern_proc_pid(pids[i], oldp + len, oldlenp);
+    if (r.err) continue;
+    if (!copy_in(&one, oldlenp, sizeof one)) return Sys::fail(d::EFAULT_);
+    len += one;
+  }
+  if (!oldp) len += 16 * kSize;  // room for processes that start before the second call
+  if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
+  return full ? Sys::fail(d::ENOMEM_) : Sys::ok();
+}
+#endif
+
 // KERN_PROCARGS2: int argc, executable path, NUL, argv[0], NUL, trailing NUL.
 // Matches XNU's sysctl_procargsx: read-only, live process only, and caller must
 // be root or match the target's effective UID.
@@ -477,6 +521,10 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
+#ifdef __x86_64__
+    if (n >= 3 && name[0] == 1 && name[1] == 14 && (name[2] == 0 || (name[2] >= 2 && name[2] <= 6)))
+      return kern_proc_list(name[2], n > 3 ? name[3] : 0, n > 3, a[2], a[3]);  // Apfelkern
+#endif
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }

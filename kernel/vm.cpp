@@ -336,7 +336,15 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   if (mask >= kPage) align = mask + 1;
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
     bool heap = is_heap_tag(flags >> 24);
+#ifdef __x86_64__
+    // Apfelkern: XNU for x86_64 has one range for all allocations. A process of the iOS
+    // simulator maps several hundred libraries one by one (it has no shared cache) and
+    // needs more than the 12 GiB below kDefaultRangeEnd. So an allocation that finds no
+    // place in its range takes one in the rest of the low range.
+    uint64_t lo = kGuestLo, hi = kGuestHi;
+#else
     uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
+#endif
     uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
     addr = allocate(len, hint, align);
     if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range

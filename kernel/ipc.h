@@ -40,6 +40,7 @@ int special_port_get(int task, int which, uint32_t* name);
 int special_port_set(int task, int which, uint32_t name);
 // Host special ports (HOST_PORT 1, HOST_PRIV_PORT 2, others set by launchd).
 int host_special_get(int which, uint32_t* name);
+uint32_t clock_service_get();  // Apfelkern: see ipc.cpp
 int host_special_set(int which, uint32_t name);
 // Registered ports (mach_ports_register/lookup, posix_spawn PSPA_REGISTERED_PORTS).
 int registered_get(int task, int which, uint32_t* name);

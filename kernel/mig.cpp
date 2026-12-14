@@ -371,6 +371,20 @@ bool parse(Request& rq) {
 
 Kobj kobject(uint32_t name) { return ipc::kobject_of(name); }
 
+// Apfelkern: one main port of IOKit for each process, as in XNU: a task that asks again gets
+// the name that it has, with one more reference. A new port for each request filled the port
+// table when a program asked many times and released nothing. A forked child that has no name
+// for the port of its parent gets a new name for it (ipc::kobject_port_of).
+static uint32_t io_main_port() {
+  static uint32_t port;
+  static pid_t owner;
+  if (owner != getpid()) {  // after a fork: the note of the parent is not ours
+    owner = getpid();
+    port = 0;
+  }
+  return ipc::kobject_port_of(Kobj::kIoMain, 0, &port);
+}
+
 uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap,
                uint32_t* out_size, uint64_t* reply_notifier) {
   Reply r(rq, out, cap);
@@ -427,7 +441,12 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_get_clock_service: {
+#ifdef __x86_64__
+      // Apfelkern: a new send right for each request (ipc::clock_service_get).
+      uint32_t name = ipc::clock_service_get(), disp = MACH_MSG_TYPE_MOVE_SEND;
+#else
       uint32_t name = ipc::kClockName, disp = MACH_MSG_TYPE_COPY_SEND;
+#endif
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -436,7 +455,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t name = 0, disp = MACH_MSG_TYPE_MOVE_SEND;
       int which = arg<int32_t>(rq, 4);
       int kr = 0;
-      if (which == 3) name = ipc::kobject_port(Kobj::kIoMain, 0);  // HOST_IO_MAIN_PORT
+      if (which == 3) name = io_main_port();  // HOST_IO_MAIN_PORT
       else kr = ipc::host_special_get(which, &name);
       n = kr ? r.simple(kr) : r.ports(&name, &disp, 1);
       return 0;
@@ -590,8 +609,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_get_io_main: {
-      // A new send right each time (names cached across fork would be stale).
-      uint32_t name = ipc::kobject_port(Kobj::kIoMain, 0), disp = MACH_MSG_TYPE_MOVE_SEND;
+      uint32_t name = io_main_port(), disp = MACH_MSG_TYPE_MOVE_SEND;
       n = r.ports(&name, &disp, 1);
       return 0;
     }
@@ -927,6 +945,60 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     // A garbage collector stopping the world (Boehm GC in Unity's IL2CPP): the thread is the
     // one the message was sent to, named by the port in the sender's space (this process's).
+#ifdef __x86_64__
+    // Apfelkern: the threads of the task of the caller, as a list of send rights. The system
+    // library of the iOS simulator asks for it at the start of each daemon and stops the
+    // daemon with "task_threads failed" when it gets no list. Another task gets no answer.
+    case gen::MIG_task_threads_from_user: {
+      if (ipc::pid_of_task(static_cast<int>(rq.kobj_data)) != proc::self_pid()) {
+        n = r.simple(5 /* KERN_FAILURE */);
+        return 0;
+      }
+      static thread_local uint32_t names[1024];  // read after this function returns
+      uint32_t count = static_cast<uint32_t>(live_thread_ports(names, 1024));
+      n = r.ool_ports(names, count, MACH_MSG_TYPE_COPY_SEND, &count, 4);
+      return 0;
+    }
+    // (flavor, count) -> count, info[count]. The layouts are those of <mach/thread_info.h>:
+    // THREAD_BASIC_INFO (3, 10 words), THREAD_IDENTIFIER_INFO (4, 6 words) and
+    // THREAD_EXTENDED_INFO (5, 28 words). The times and the load are zero.
+    case gen::MIG_thread_info: {
+      const uint32_t flavor = arg<uint32_t>(rq, 0);
+      uint32_t count = arg<uint32_t>(rq, 4);
+      uint64_t tid = 0, tsd = 0;
+      if (!thread_ids_port(rq.remote, &tid, &tsd)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      uint32_t reply[1 + 28] = {};
+      uint32_t need = 0;
+      if (flavor == 3) {
+        need = 10;
+        reply[1 + 5] = 1;  // policy: POLICY_TIMESHARE
+        reply[1 + 6] = 3;  // run_state: TH_STATE_WAITING
+        reply[1 + 7] = 1;  // flags: TH_FLAGS_SWAPPED
+      } else if (flavor == 4) {
+        need = 6;
+        // The queue pointer of libdispatch is the thread data slot 20.
+        const uint64_t v[3] = {tid, tsd, tsd ? tsd + 20 * 8 : 0};
+        memcpy(reply + 1, v, sizeof v);
+      } else if (flavor == 5) {
+        need = 28;
+        reply[1 + 5] = 1;   // pth_policy
+        reply[1 + 6] = 3;   // pth_run_state
+        reply[1 + 9] = 31;  // pth_curpri
+        reply[1 + 10] = 31; // pth_priority
+        reply[1 + 11] = 63; // pth_maxpriority
+      }
+      if (!need || count < need) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      reply[0] = need;
+      n = r.simple(KERN_SUCCESS, reply, 4 * (1 + need));
+      return 0;
+    }
+#endif
     case gen::MIG_thread_suspend:
       n = r.simple(thread_suspend_port(rq.remote));
       return 0;

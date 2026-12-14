@@ -59,6 +59,8 @@ func main() {
 		err = cacheInfoCmd(os.Args[2:])
 	case "intel": // Apfelkern
 		err = intelCmd(os.Args[2:])
+	case "simruntime": // Apfelkern
+		err = simruntimeCmd(os.Args[2:])
 	case "app": // Apfelkern
 		err = appCmd(os.Args[2:])
 	default:
@@ -84,6 +86,8 @@ func usage() {
        fwprep job -root DIR
        fwprep cacheinfo FILE
        fwprep intel -root DIR | -ls | -get MEMBER | -system DIR | -cryptex DIR InstallAssistant.pkg
-       fwprep app -root DIR | -ls IMAGE.dmg`)
+       fwprep app -root DIR | -ls IMAGE.dmg
+       fwprep simruntime -key KEY -root DIR | -unpack DIR | -ls ASSET.aar
+       fwprep simruntime -root DIR | -ls IMAGE.dmg`)
 	os.Exit(2)
 }

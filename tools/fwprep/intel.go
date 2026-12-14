@@ -797,7 +797,7 @@ func (in *installer) install(root string) error {
 	if err := prepareMacOSData(root); err != nil {
 		return fmt.Errorf("macOS data volume: %w", err)
 	}
-	return nil
+	return keepIntelJobs(root)
 }
 
 // links makes the hard links of the System volume, which the archive has once: links.txt
@@ -868,6 +868,9 @@ func intelCmd(args []string) error {
 	fl.Parse(args)
 	if *registry != "" && fl.NArg() == 0 {
 		if err := installIntelRegistry(*registry); err != nil {
+			return err
+		}
+		if err := keepIntelJobs(*registry); err != nil {
 			return err
 		}
 		return applyStorageClasses(*registry)

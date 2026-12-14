@@ -23,6 +23,9 @@ const char* shm_dir();
 const char* cwd();
 // Changes the working directory; returns 0 or a Darwin errno.
 int chdir(const char* guest);
+// Apfelkern: the same for the calling thread only. A null path gives the thread the
+// directory of the process again.
+int thread_chdir(const char* guest);
 
 // Resolves a guest path (relative to cwd or dirfd_guest_path if not null) to a host path.
 // follow_last: resolve a symbolic link in the last component. Returns 0 or a Darwin

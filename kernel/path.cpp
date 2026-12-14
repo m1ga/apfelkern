@@ -144,7 +144,28 @@ void set_shm_parent(const char* dir) {
 }
 
 const char* shm_dir() { return g_shm; }
-const char* cwd() { return g_cwd; }
+// Apfelkern: the working directory of one thread (__pthread_chdir, __pthread_fchdir). The
+// copy code of macOS sets one in a work thread and then uses relative paths. A thread
+// with none uses the directory of the process.
+static thread_local bool t_has_cwd = false;
+static thread_local char t_cwd[kMax];
+
+const char* cwd() { return t_has_cwd ? t_cwd : g_cwd; }
+
+int thread_chdir(const char* guest) {
+  if (!guest) {
+    t_has_cwd = false;
+    return 0;
+  }
+  char host[kMax], resolved[kMax];
+  if (int e = resolve(guest, true, host, resolved)) return e;
+  struct stat st;
+  if (stat(host, &st) != 0) return darwin::err(errno);
+  if (!S_ISDIR(st.st_mode)) return darwin::ENOTDIR_;
+  strcpy(t_cwd, resolved);
+  t_has_cwd = true;
+  return 0;
+}
 
 int chdir(const char* guest) {
   char host[kMax], resolved[kMax];
@@ -170,7 +191,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
   if (guest[0] == '/') {
     out[0] = '/'; out[1] = 0; olen = 1;
   } else {
-    const char* b = base ? base : g_cwd;
+    const char* b = base ? base : cwd();  // Apfelkern: the thread can have its own
     olen = strlen(b);
     memcpy(out, b, olen + 1);
   }

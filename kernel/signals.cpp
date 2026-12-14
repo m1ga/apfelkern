@@ -452,7 +452,7 @@ void apply_darwin_mask_to_sigset(uint32_t dmask, sigset_t* set) {
 
 bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const GuestSigAction& act,
                                 const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
-                                bool from_host_signal) {
+                                bool from_host_signal, uint64_t fault_addr = 0) {
   if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) return false;
 #ifndef __x86_64__  // Apfelkern
   auto& m = uc->uc_mcontext;
@@ -483,6 +483,12 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     frame.si.pid = sender_pid;
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
+    // Apfelkern: a fault has an address in the place of a sender.
+    if (fault_addr || dsig == 10 || dsig == 11) {
+      frame.si.addr = fault_addr;
+      frame.si.uid = 0;
+      frame.si.status = 0;
+    }
   }
   frame.uc.uc_onstack = (th && th->on_altstack) ? 1 : 0;
   frame.uc.uc_sigmask = saved_dmask;
@@ -679,6 +685,26 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
 }
 
+// Apfelkern: see signals.h.
+int live_thread_ports(uint32_t* out, int cap) {
+  int n = 0;
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    const uint32_t port = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+    if (port && n < cap) out[n++] = port;
+  }
+  return n;
+}
+
+bool thread_ids_port(uint32_t port, uint64_t* tid, uint64_t* tsd) {
+  ThreadHost* th = live_find(port);
+  if (!th) return false;
+  *tid = th->guest_tid;
+  *tsd = th->tsd;
+  return true;
+}
+
 int thread_suspend_port(uint32_t port) {
   ThreadHost* th = live_find(port);
   if (!th) {
@@ -730,17 +756,28 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
+  bool briefly = false;  // Apfelkern: suspended only for this call
   ucontext_t* uc = nullptr;
   if (th == g_tls_th) {
     uc = th->in_call;
   } else {
     if (load(&th->suspend_count) <= 0) {
+#ifdef __x86_64__
+      // Apfelkern: XNU gives the state of a thread that runs. A sampler of the iOS simulator
+      // asks for it in a loop until it gets one. The thread stands still for the read.
+      if (thread_suspend_port(port) != 0) return 5;
+      briefly = true;
+#else
       logf("ikernel: thread_get_state of thread %d, which is not suspended", th->host_tid);
       return 5;
+#endif
     }
     uc = load(&th->stopped) ? th->stopped_uc : __atomic_load_n(&th->in_call, __ATOMIC_ACQUIRE);
   }
-  if (!uc) return 5;
+  if (!uc) {
+    if (briefly) thread_resume_port(port);
+    return 5;
+  }
 #ifdef __x86_64__
   DarwinThreadState64 st;
   thread_state_from_host(&st, uc);
@@ -767,6 +804,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   memcpy(out + head, st, sizeof st);
 #endif
   *count = head + kWords;
+  if (briefly) thread_resume_port(port);
   return 0;
 }
 
@@ -1313,6 +1351,39 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     signal(sig, SIG_DFL);
     return;
   }
+#ifdef __x86_64__
+  // Apfelkern: a fault in guest code goes to the handler of the guest, if it has one. The
+  // Java machine makes a fault on purpose at its start and continues from its handler.
+  // macOS sends SIGSEGV for an address with no mapping and SIGBUS for a mapping that
+  // refuses the access. The low range is reserved with no access, so the page map tells
+  // the two cases apart there.
+  if (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE) {
+    const uint64_t addr = reinterpret_cast<uint64_t>(si->si_addr);
+    int dsig = sig == SIGFPE ? 8 : 11;
+    int code = si->si_code;
+    if (sig == SIGBUS) {
+      dsig = 10;
+    } else if (sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
+      const bool unmapped = addr >= vm::kGuestLo && addr < vm::kGuestHi && vm::is_free(vm::round_down(addr), vm::kPage);
+      if (unmapped) code = 1;  // SEGV_MAPERR
+      else dsig = 10, code = 2;  // BUS_ADRERR: KERN_PROTECTION_FAILURE
+    } else if (sig == SIGSEGV) {
+      code = 1;
+    }
+    ThreadHost* th = current_thread();
+    if (!th) th = g_tls_th;
+    if (th && g_sigact_lock.exchange(1, std::memory_order_acquire) == 0) {
+      const GuestSigAction act = g_guest_actions[dsig];
+      if (act.handler > 1 && (act.flags & kDarwinSaResethand)) g_guest_actions[dsig] = {};
+      g_sigact_lock.store(0, std::memory_order_release);
+      if (act.handler > 1 && act.tramp && !(th->guest_sigmask & (1u << (dsig - 1)))) {
+        siginfo_t info = *si;
+        info.si_code = code;
+        if (deliver_guest_signal_frame(th, uc, dsig, act, &info, 0, th->guest_sigmask, true, addr)) return;
+      }
+    }
+  }
+#endif
   switch (sig) {
     case SIGSYS: {
       ThreadHost* th = current_thread();

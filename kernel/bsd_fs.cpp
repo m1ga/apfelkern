@@ -1069,6 +1069,21 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
       *out = (e = path::chdir(gpath)) ? Sys::fail(e) : Sys::ok();
       return true;
+#ifdef __x86_64__
+    // Apfelkern: the working directory of the calling thread. The descriptor -1 ends it.
+    case B___pthread_chdir:
+      *out = (e = path::thread_chdir(gstr(a[0]))) ? Sys::fail(e) : Sys::ok();
+      return true;
+    case B___pthread_fchdir:
+      if (static_cast<int>(a[0]) == -1) {
+        path::thread_chdir(nullptr);
+        *out = Sys::ok();
+        return true;
+      }
+      if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
+      *out = (e = path::thread_chdir(gpath)) ? Sys::fail(e) : Sys::ok();
+      return true;
+#endif
     case B_pipe: {
       int fds[2];
       if (pipe(fds) != 0) { *out = Sys::fail(d::err(errno)); return true; }

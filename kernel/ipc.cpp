@@ -57,6 +57,8 @@ struct Msg {
   uint32_t bits;
   uint32_t id;
   uint32_t dest_right;
+  // Apfelkern: the message holds one send right of its destination port (copyin counted it).
+  bool dest_counted;
   uint32_t reply_port;
   uint8_t reply_right;
   uint64_t io_notifier;  // the weak notifier reference carried by an IOKit callback
@@ -1210,6 +1212,14 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   }
   meta.reply_name = insert(m->reply_port, m->reply_right);
   m->reply_port = 0;
+  // Apfelkern: the receiver gets no send right for the destination, so the right that the
+  // message held goes here, as in XNU. Without this, a port that got one message from a send
+  // right never had zero send rights. diskarbitrationd then got no MACH_NOTIFY_NO_SENDERS
+  // for a session that its client closed, and kept each session.
+  if (m->dest_counted) {
+    m->dest_counted = false;
+    drop_send(dest_id);
+  }
   Port& dp = g->ports[dest_id];
   uint32_t idx = rev(g_task)[dest_id];
   meta.local_name = idx ? name_of(idx) : 0;
@@ -1748,6 +1758,17 @@ int host_special_get(int which, uint32_t* name) {
   g->ports[id].srights++;
   *name = insert(id, R_SEND);
   return 0;
+}
+
+// Apfelkern: a send right of the clock port in the space of the caller, for
+// host_get_clock_service. The Java machine releases the right after each use, so the fixed
+// name of the task start does not stay valid.
+uint32_t clock_service_get() {
+  IpcHold h;
+  const uint32_t id = g->clock_port;
+  if (!id || id == kDead || !g->ports[id].alive) return 0;
+  g->ports[id].srights++;
+  return insert(id, R_SEND);
 }
 
 int host_special_set(int which, uint32_t name) {
@@ -2565,6 +2586,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   m->sender_auid = -1;
   m->sender_asid = 100000;
   m->dest_right = right;
+  m->dest_counted = right == R_SEND;  // Apfelkern
   if (notifier) {
     m->descs[0].port = notifier;
     m->starts_io_interest = true;
@@ -2602,6 +2624,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
+            m->dest_counted = right == R_SEND;  // Apfelkern
             enqueue(dest_id, m);
           }
         }

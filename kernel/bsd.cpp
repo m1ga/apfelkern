@@ -47,6 +47,7 @@
 #ifdef __x86_64__
 #include "fsevents.h"  // Apfelkern
 #include "rootless.h"  // Apfelkern
+#include "mappedpath.h"  // Apfelkern
 #endif
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -466,6 +467,11 @@ Sys do_fcntl(const uint64_t* a) {
         struct stat st;
         if (fstat(fd, &st) == 0) memcpy(gp<uint8_t>(arg), &st.st_size, 8);
       }
+      // Apfelkern: dyld loads dyld_sim, the loader of a simulator system, with command 83.
+      // XNU puts the end of the signed range into fs_file_start, as an offset in the slice.
+      // The signature starts where that range ends, and fs_blob_start has this offset. With
+      // no answer, dyld says "dyld_sim code signature does not cover all of dyld_sim".
+      if (cmd == 83 && arg && vm::range_in_guest(arg, 24)) memcpy(gp<uint8_t>(arg), gp<uint8_t>(arg + 8), 8);
       return Sys::ok();
     case 7: case 8: case 9:      // F_GETLK, F_SETLK, F_SETLKW
     case 10: case 93:            // F_SETLKWTIMEOUT, F_OFD_SETLKWTIMEOUT
@@ -1941,6 +1947,43 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           }
           return Sys::ok();
         }
+        // The same question with audit tokens: {pid, pid version, audit token out, path size
+        // in and out, path}. tccd asks it for each request. Without an answer it refuses, and
+        // CoreSimulator then cannot start launchd_sim.
+        if (call == 0xb6) {
+          uint64_t args[5];
+          if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+          const int32_t pid = proc::responsible_of(static_cast<int32_t>(args[0]));
+          proc::Cred cr{};
+          if (!pid || !proc::cred_of_pid(pid, &cr)) return Sys::fail(d::ESRCH_);
+          const int32_t asid = proc::asid_of_pid(pid);
+          const int32_t token[8] = {trap::audit_auid_of(asid), static_cast<int32_t>(cr.euid),
+                                    static_cast<int32_t>(cr.egid), static_cast<int32_t>(cr.ruid),
+                                    static_cast<int32_t>(cr.rgid), pid, asid, 1};
+          if (args[2] && vm::range_in_guest(args[2], sizeof token)) memcpy(gp<uint8_t>(args[2]), token, sizeof token);
+          if (args[3] && vm::range_in_guest(args[3], 8)) {
+            uint64_t cap;
+            memcpy(&cap, gp<uint8_t>(args[3]), 8);
+            char exe[1024] = "";
+            proc::path_of(pid, exe, sizeof exe);
+            uint64_t need = strlen(exe) + 1;
+            if (args[4] && cap >= need && vm::range_in_guest(args[4], need)) memcpy(gp<char>(args[4]), exe, need);
+            else need = 0;
+            memcpy(gp<uint8_t>(args[3]), &need, 8);
+          }
+          return Sys::ok();
+        }
+        // Set with an audit token: {pid, pid version} becomes the responsible process of the
+        // caller (0xb7).
+        if (call == 0xb7) {
+          int64_t args[2];
+          if (!vm::range_in_guest(a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          memcpy(args, gp<uint8_t>(a[2]), sizeof args);
+          return proc::set_responsible(proc::self_pid(), static_cast<int32_t>(args[0]))
+                     ? Sys::ok() : Sys::fail(d::ESRCH_);
+        }
+        ILOG(kMissing, "__mac_syscall Quarantine %u", call);
         return Sys::fail(d::ENOATTR_);     // no quarantine attribute on proc/file
       }
       ILOG(kMissing, "__mac_syscall %s %u", policy ? policy : "?", call);
@@ -2077,6 +2120,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           known = cached;
         }
       }
+#ifdef __x86_64__
+      // Apfelkern: a file that this process mapped or holds open (arch/x86_64/mappedpath.cpp).
+      // dyld puts the path of each shared cache into the image list for a debugger and
+      // reads a null string when this call fails.
+      if (!known) {
+        char hp[path::kMax];
+        struct stat st;
+        if (apfelkern::mapped_host_path(a[3], hp, sizeof hp) && path::to_guest(hp, cached) &&
+            lstat(hp, &st) == 0 && volume_dev(hp) == static_cast<int32_t>(fsid[0]) &&
+            static_cast<uint64_t>(st.st_ino) == a[3])
+          known = cached;
+      }
+#endif
       // Object 2 is a volume's root directory (Foundation finds the volume of a file
       // this way before replacing it atomically).
       if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]));

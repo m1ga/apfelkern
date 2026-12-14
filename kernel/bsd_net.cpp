@@ -9,6 +9,7 @@
 #include <netinet/tcp.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
+#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -1295,6 +1296,46 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
       *out = host(r);
+      return true;
+    }
+    // Apfelkern: sendfile(fd, s, offset, off_t* len, hdtr, flags) sends a file to a socket.
+    // XNU answers ENOTSOCK for another target. libuv copies a file with this call first and
+    // takes its own copy loop after that answer (Node: fs.copyFileSync).
+    case B_sendfile: {
+      const int file = static_cast<int>(a[0]), sock = static_cast<int>(a[1]);
+      struct stat fst, sst;
+      if (fstat(file, &fst) != 0 || fstat(sock, &sst) != 0) {
+        *out = Sys::fail(d::EBADF_);
+        return true;
+      }
+      if (!S_ISSOCK(sst.st_mode)) {
+        *out = Sys::fail(d::ENOTSOCK_);
+        return true;
+      }
+      if (a[4]) {  // headers and trailers
+        *out = Sys::fail(d::ENOTSUP_);
+        return true;
+      }
+      if (!a[3] || !vm::range_in_guest(a[3], 8)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      off_t off = static_cast<off_t>(a[2]);
+      int64_t want = *gp<int64_t>(a[3]), sent = 0;
+      if (want == 0) want = fst.st_size > off ? fst.st_size - off : 0;  // to the end of the file
+      int err = 0;
+      while (sent < want) {
+        ssize_t r = sendfile(sock, file, &off, static_cast<size_t>(want - sent));
+        if (r < 0) {
+          if (errno == EINTR && sent == 0) continue;
+          err = errno;
+          break;
+        }
+        if (r == 0) break;
+        sent += r;
+      }
+      *gp<int64_t>(a[3]) = sent;
+      *out = err ? Sys::fail(d::err(err)) : Sys::ok();
       return true;
     }
     case B_sendto: case B_sendto_nocancel: {

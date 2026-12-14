@@ -32,7 +32,7 @@ add_executable(ikernel
   shm.cpp proc.cpp memobj.cpp iokit.cpp battery.cpp torch.cpp hostlink.cpp threads.cpp
   kevent.cpp
   arch/x86_64/trap.cpp arch/x86_64/commpage.cpp arch/x86_64/entry.S arch/x86_64/hostnet.cpp
-  arch/x86_64/fsevents.cpp arch/x86_64/hosttime.cpp arch/x86_64/rootless.cpp arch/x86_64/script.cpp
+  arch/x86_64/fsevents.cpp arch/x86_64/hosttime.cpp arch/x86_64/rootless.cpp arch/x86_64/script.cpp arch/x86_64/mappedpath.cpp
   $<TARGET_OBJECTS:start>
 )
 target_include_directories(ikernel PRIVATE . arch/x86_64)

@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -927,6 +928,18 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         int listening = 0;
         socklen_t len = sizeof listening;
         avail = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening ? 1 : 0;
+      }
+      // Apfelkern: a level event for a socket with nothing to read is stale. The socket is
+      // armed again as soon as an event leaves, so data that the program then reads makes
+      // the knote active a second time. XNU looks at the socket when it delivers. libinfo
+      // reads with a blocking call after the event, and held its lock without end.
+      if (k.kev.filter == EVFILT_READ && avail == 0 && !(k.kev.flags & (EV_EOF | EV_CLEAR))) {
+        pollfd pf{fd, POLLIN | POLLRDHUP, 0};
+        if (poll(&pf, 1, 0) == 0) {
+          k.active = false;
+          epoll_arm(i);
+          return false;
+        }
       }
       out->data = avail;
       k.active = false;
