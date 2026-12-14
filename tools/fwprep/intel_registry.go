@@ -13,7 +13,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -411,6 +413,66 @@ const (
 	intelScreenHeight = 900
 )
 
+// The color primaries of the display: Display P3, the color space of the panels of Mac
+// laptops since 2016 and of the pictures of macOS (the wallpapers). With no EDID, ColorSync
+// gives the display a profile of its own, and QuartzCore converts each P3 picture into it
+// with a range wider than 0 to 1. It keeps such a picture as 16-bit floats, and WindowServer
+// converts each of its pixels in software when it draws. The Sonoma wallpaper cost
+// WindowServer about 35 seconds of CPU time in each boot that way.
+var intelDisplayPrimaries = [8]float64{
+	0.680, 0.320, // red x, y
+	0.265, 0.690, // green
+	0.150, 0.060, // blue
+	0.3127, 0.3290, // white (D65)
+}
+
+// intelEDID is the EDID 1.4 block of the display, made here from the VESA layout: the
+// vendor and product of DisplayVendorID and DisplayProductID, the P3 primaries, and one
+// detailed timing for the screen size (CVT, 60 Hz, the pixel clock of IOFBCurrentPixelClock).
+func intelEDID() []byte {
+	e := make([]byte, 128)
+	copy(e, []byte{0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00})
+	e[8], e[9] = 0x55, 0xcb // "UNK" in three 5-bit letters
+	binary.LittleEndian.PutUint16(e[10:], 0x717)
+	e[17] = 2020 - 1990 // year of manufacture
+	e[18], e[19] = 1, 4 // EDID 1.4
+	e[20] = 0xa5        // digital input, 8 bits for each color, DisplayPort
+	e[21], e[22] = 33, 21
+	e[23] = 120  // gamma 2.2
+	e[24] = 0x02 // the first detailed timing is the preferred mode, not sRGB
+	var c [8]uint16
+	for i, v := range intelDisplayPrimaries {
+		c[i] = uint16(math.Round(v * 1024))
+	}
+	e[25] = byte((c[0]&3)<<6 | (c[1]&3)<<4 | (c[2]&3)<<2 | c[3]&3)
+	e[26] = byte((c[4]&3)<<6 | (c[5]&3)<<4 | (c[6]&3)<<2 | c[7]&3)
+	for i := range c {
+		e[27+i] = byte(c[i] >> 2)
+	}
+	for i := 38; i < 54; i += 2 {
+		e[i], e[i+1] = 1, 1 // no standard timings
+	}
+	// The detailed timing: 1440x900, blanking 464x34, sync offset 80x3, sync width 152x6.
+	const hActive, hBlank, vActive, vBlank = intelScreenWidth, 464, intelScreenHeight, 34
+	d := e[54:72]
+	binary.LittleEndian.PutUint16(d, 106500000/10000)
+	d[2], d[3], d[4] = byte(hActive&0xff), byte(hBlank&0xff), byte(hActive>>8<<4|hBlank>>8)
+	d[5], d[6], d[7] = byte(vActive&0xff), byte(vBlank&0xff), byte(vActive>>8<<4|vBlank>>8)
+	d[8], d[9], d[10], d[11] = 80, 152, 3<<4|6, 0
+	d[12], d[13], d[14] = 330&0xff, 210, 330>>8<<4|210>>8
+	d[17] = 0x1c // digital separate sync, vertical sync positive
+	// The name of the display, and two empty descriptors.
+	copy(e[72:90], append([]byte{0, 0, 0, 0xfc, 0}, []byte("Apfelkern\n   ")...))
+	copy(e[90:95], []byte{0, 0, 0, 0x10, 0})
+	copy(e[108:113], []byte{0, 0, 0, 0x10, 0})
+	var sum byte
+	for _, b := range e[:127] {
+		sum += b
+	}
+	e[127] = -sum
+	return e
+}
+
 // intelDisplay is the display hardware: a graphics card that has only a frame buffer, with
 // no driver for its processor, as a virtual machine with a plain VGA card has. macOS draws
 // on such a card with the CPU. The classes are those of IOGraphicsFamily, which Apple
@@ -431,6 +493,8 @@ func intelDisplay() *regNode {
 			{"DisplaySerialNumber", vU32(0)},
 			{"IODisplayConnectFlags", vData(u32(0x800))}, // built in
 			{"IODisplayPrefsKey", vStr("IOService:/" + intelModel + "/PCI0@0/display@2/IONDRVFramebuffer/display0/AppleDisplay-756e6b6e-717")},
+			{"IODisplayEDID", vData(intelEDID())},
+			{"IODisplayEDIDOriginal", vData(intelEDID())},
 			{"IOPowerManagement", vDict{{"CurrentPowerState", vNum(3)}, {"MaxPowerState", vNum(3)}}},
 		},
 	}

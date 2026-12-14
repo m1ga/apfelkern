@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -418,3 +419,33 @@ func TestRemoveIDroidDesktopJob(t *testing.T) {
 }
 
 var uuidForm = regexp.MustCompile(`^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$`)
+
+func TestIntelEDID(t *testing.T) {
+	e := intelEDID()
+	if len(e) != 128 || !bytes.Equal(e[:8], []byte{0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0}) {
+		t.Fatalf("header % x", e[:8])
+	}
+	var sum byte
+	for _, b := range e {
+		sum += b
+	}
+	if sum != 0 {
+		t.Fatalf("checksum: sum %d", sum)
+	}
+	// The primaries read back as P3 within the 10-bit step.
+	for i, want := range intelDisplayPrimaries {
+		shift := uint(6 - 2*(i%4))
+		v := uint16(e[27+i])<<2 | uint16(e[25+i/4]>>shift)&3
+		if got := float64(v) / 1024; math.Abs(got-want) > 0.001 {
+			t.Errorf("coordinate %d: %.4f, want %.4f", i, got, want)
+		}
+	}
+	if e[24]&4 != 0 {
+		t.Error("the sRGB flag is set")
+	}
+	w := int(e[56]) | int(e[58]>>4)<<8
+	h := int(e[59]) | int(e[61]>>4)<<8
+	if w != intelScreenWidth || h != intelScreenHeight {
+		t.Errorf("detailed timing %dx%d", w, h)
+	}
+}
