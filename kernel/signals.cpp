@@ -36,6 +36,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "shm.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -402,6 +403,20 @@ struct SigActHold {
   SigActHold() { while (g_sigact_lock.exchange(1, std::memory_order_acquire)) sched_yield(); }
   ~SigActHold() { g_sigact_lock.store(0, std::memory_order_release); }
 };
+
+// Apfelkern: the signals that a knote of this process watches (bit dsig - 1), and how often each
+// came (see watch_signal).
+std::atomic<uint32_t> g_watched_sigs{0};
+std::atomic<uint32_t> g_sig_counts[32];
+
+// The host handler for an ignored signal that a knote watches. Called with the lock held.
+void catch_watched_signal(int lsig) {
+  struct sigaction sa{};
+  sigemptyset(&sa.sa_mask);
+  sa.sa_sigaction = reinterpret_cast<void (*)(int, siginfo_t*, void*)>(idroid_signal_entry);
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;  // ignored: no call of the guest ends with EINTR
+  sigaction(lsig, &sa, nullptr);
+}
 
 #ifndef __x86_64__  // Apfelkern
 fpsimd_context* find_fpsimd(mcontext_t& m) {
@@ -1429,6 +1444,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // Capture guest sender PID before signalling autoreap, so deferred delivery still sees
     // the child's guest PID even if automatic reaping retires its Proc slot first.
     const int32_t sender_pid = translate_sender_pid(si);
+    // Apfelkern: a signal that a knote watches is counted, and the guest ignores it still if it
+    // ignores it (watch_signal).
+    if (dsig != 20 && (g_watched_sigs.load(std::memory_order_acquire) & (1u << (dsig - 1)))) {
+      g_sig_counts[dsig].fetch_add(1, std::memory_order_release);
+      if (std::atomic<uint32_t>* w = proc::events_word()) shm::wake_all(w);
+      if (__atomic_load_n(&g_guest_actions[dsig].handler, __ATOMIC_RELAXED) == 1) return;
+    }
     if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire)) {
       g_need_reap_children.store(true, std::memory_order_release);
     }
@@ -1697,6 +1719,9 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
               apply_darwin_mask_to_sigset(new_act.mask, &sa.sa_mask);
               sigaction(lsig, &sa, nullptr);
             }
+          } else if (new_act.handler == 1 &&
+                     (g_watched_sigs.load(std::memory_order_relaxed) & (1u << (dsig - 1)))) {
+            catch_watched_signal(lsig);  // Apfelkern: a knote counts it (watch_signal)
           } else if (new_act.handler == 0 || new_act.handler == 1) {
             sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
             sigaction(lsig, &sa, nullptr);
@@ -1723,6 +1748,24 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
     memcpy(dst + 12, &old_act.flags, 4);
   }
   return 0;
+}
+
+// Apfelkern: see signals.h.
+void watch_signal(int dsig) {
+  if (dsig < 1 || dsig > 31 || dsig == 20 || !is_deliverable_darwin_sig(dsig)) return;
+  const int lsig = proc::darwin_signal_to_linux(dsig);
+  if (lsig <= 0) return;
+  SigActHold h;
+  if (g_watched_sigs.fetch_or(1u << (dsig - 1), std::memory_order_acq_rel) & (1u << (dsig - 1))) return;
+  struct sigaction cur{};
+  if (sigaction(lsig, nullptr, &cur) != 0 || cur.sa_handler != SIG_IGN) return;
+  // Ignored, by the guest or since its start (inherited): the guest sees SIG_IGN either way.
+  if (g_guest_actions[dsig].handler == 0) g_guest_actions[dsig].handler = 1;
+  catch_watched_signal(lsig);
+}
+
+uint32_t signal_count(int dsig) {
+  return dsig >= 1 && dsig <= 31 ? g_sig_counts[dsig].load(std::memory_order_acquire) : 0;
 }
 
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr) {
@@ -1963,6 +2006,16 @@ void guest_signals_on_exec(ThreadHost* th) {
           if (lsig > 0) signal(lsig, SIG_DFL);
         }
       }
+    }
+  }
+  // Apfelkern: the knotes end with the image. An ignored signal stays ignored, as on XNU.
+  {
+    SigActHold h;
+    const uint32_t watched = g_watched_sigs.exchange(0, std::memory_order_acq_rel);
+    for (int dsig = 1; dsig <= 31; ++dsig) {
+      if (!(watched & (1u << (dsig - 1))) || g_guest_actions[dsig].handler != 1) continue;
+      int lsig = proc::darwin_signal_to_linux(dsig);
+      if (lsig > 0) signal(lsig, SIG_IGN);
     }
   }
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);

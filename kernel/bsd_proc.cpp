@@ -15,6 +15,7 @@
 #include "log.h"
 #include "trap.h"
 #include "proc.h"
+#include "vm.h"
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -89,7 +90,7 @@ Sys proc_info_extended_id(Ctx& c, const uint64_t* a) {
 }
 
 // proc_info(callnum, pid, flavor, arg, buffer, buffersize)
-Sys proc_info(Ctx&, const uint64_t* a) {
+Sys proc_info(Ctx& c, const uint64_t* a) {
   int call = static_cast<int>(a[0]);
   int pid = static_cast<int>(a[1]);
   int flavor = static_cast<int>(a[2]);
@@ -242,6 +243,31 @@ Sys proc_info(Ctx&, const uint64_t* a) {
       if (!proc::path_of(pid, nullptr, 0)) return Sys::fail(d::ESRCH_);
       memset(reinterpret_cast<void*>(buf), 0, kSizes[flavor]);
       return Sys::ok();
+    }
+    // Apfelkern: the calls that end or signal another process. launchd ends a job with
+    // proc_terminate or proc_terminate_delegate. Without them launchd left the job running, and
+    // xcrun simctl shutdown waited for the end of launchd_sim. The audit token of a process holds
+    // its pid in word 5. The delegate calls pass two tokens: the instigator, then the target.
+    // A terminate call sends SIGTERM and returns the signal (XNU sends SIGKILL to a clean or
+    // suspended process of the memory status, which ikernel does not track).
+    case 7:      // TERMINATE(pid)
+    case 0x11:   // SIGNAL_AUDITTOKEN(flavor = signal, buffer = token)
+    case 0x12:   // TERMINATE_AUDITTOKEN(buffer = token)
+    case 0x13:   // DELEGATE_SIGNAL(flavor = signal, buffer = 2 tokens)
+    case 0x14: { // DELEGATE_TERMINATE(buffer = 2 tokens)
+      int32_t target = pid;
+      if (call != 7) {
+        const uint64_t want = (call == 0x13 || call == 0x14) ? 64 : 32;
+        if (cap < want || !vm::range_in_guest(buf, want)) return Sys::fail(d::EINVAL_);
+        memcpy(&target, reinterpret_cast<const uint8_t*>(buf) + (want - 32) + 20, 4);
+      }
+      const bool terminate = call == 7 || call == 0x12 || call == 0x14;
+      const int sig = terminate ? 15 : flavor;
+      if (target <= 0 || sig < 0 || sig > 31) return Sys::fail(d::EINVAL_);
+      const uint64_t k[3] = {static_cast<uint64_t>(target), static_cast<uint64_t>(sig), 0};
+      Sys r = proc::kill(c, k);
+      if (r.err || !terminate) return r;
+      return Sys::ok(static_cast<uint64_t>(sig));
     }
     case 5:   // SETCONTROL
     case 8:   // DIRTYCONTROL

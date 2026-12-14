@@ -717,11 +717,20 @@ void* proc_main(void*) {
       KevHold h;
       for (int i = 0; i < g_knote_end; ++i)
         if (g_knotes[i].used && g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
-      // Apfelkern: the SIGCHLD knotes (see the registration).
+      // Apfelkern: the signal knotes (see the registration).
       uint32_t ended = proc::child_exit_count();
       for (int i = 0; i < g_knote_end; ++i) {
         Knote& k = g_knotes[i];
-        if (!k.used || k.kev.filter != EVFILT_SIGNAL || k.kev.ident != 20 || k.p_execs == ended) continue;
+        if (!k.used || k.kev.filter != EVFILT_SIGNAL) continue;
+        if (k.kev.ident != 20) {
+          const uint32_t came = k.kev.ident <= 31 ? signal_count(static_cast<int>(k.kev.ident)) : 0;
+          if (k.p_execs == came) continue;
+          k.fired += static_cast<int32_t>(came - k.p_execs);
+          k.p_execs = came;
+          activate(i);
+          continue;
+        }
+        if (k.p_execs == ended) continue;
         // A child counts itself before its host process ends. The guest answers the event
         // with wait4 and WNOHANG, so the event waits until the host has the child to collect.
         siginfo_t si{};
@@ -942,11 +951,18 @@ int apply(int kq, const Kev& c) {
       }
       // Apfelkern: EVFILT_SIGNAL for SIGCHLD (20). libdispatch waits for the end of a child
       // this way, for example diskarbitrationd for its probe program. The knote counts the
-      // children that ended (p_execs holds the count that it saw last). The other signals
-      // still never fire.
+      // children that ended (p_execs holds the count that it saw last).
       case EVFILT_SIGNAL:
         if (c.ident == 20) {
           k.p_execs = proc::child_exit_count();
+          break;
+        }
+        // The other signals: the knote counts the signals that came (signals.h, watch_signal).
+        // launchd_sim ends the daemons of the iOS simulator with SIGTERM, which they ignore and
+        // wait for here; without this, xcrun simctl shutdown did not return.
+        if (c.ident >= 1 && c.ident <= 31) {
+          watch_signal(static_cast<int>(c.ident));
+          k.p_execs = signal_count(static_cast<int>(c.ident));
           break;
         }
         [[fallthrough]];

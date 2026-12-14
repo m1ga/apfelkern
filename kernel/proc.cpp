@@ -1560,10 +1560,18 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
     pid_t targets[kMaxProcs];
     int ntargets = 0;
+    int zombies = 0;  // Apfelkern: see below
     {
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
-        if (!p.used || p.exited || p.pgid != target_gpgid || p.host_pid <= 0) continue;
+        if (!p.used || p.pgid != target_gpgid || p.host_pid <= 0) continue;
+        // Apfelkern: a process that ended and that its parent has not collected yet is still in
+        // its group, as on XNU: the signal reaches nobody, and the call succeeds. launchd_sim
+        // asserts this when it ends a job at shutdown, and xcrun simctl shutdown did not return.
+        if (p.exited) {
+          ++zombies;
+          continue;
+        }
         if (sig == SIGCONT && p.suspend_count > 0) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
           shm::wake_all(&p.suspend_seq);
@@ -1574,7 +1582,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
         targets[ntargets++] = p.host_pid;
       }
     }
-    if (ntargets == 0) return trap::Sys::fail(d::ESRCH_);
+    if (ntargets == 0) return zombies ? trap::Sys::ok() : trap::Sys::fail(d::ESRCH_);
     if (sig == 0) return trap::Sys::ok();
     int sent = 0;
     int last_err = 0;
@@ -1590,6 +1598,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
+    if (p->exited) return trap::Sys::ok();  // Apfelkern: a zombie, as in the group case above
     hpid = p->host_pid;
   }
   if (sig == 0) return trap::Sys::ok();
