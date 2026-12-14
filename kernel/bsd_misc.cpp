@@ -24,6 +24,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "trap.h"
+#include "vm.h"
 #include "gen/trap_names.inc"
 
 namespace idroid::trap {
@@ -343,7 +344,34 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (command, pid, flags, buffer, buffersize)
       uint32_t cmd = static_cast<uint32_t>(a[0]);
       switch (cmd) {
-        case 1:   // GET_PRIORITY_LIST: no entries
+        case 1: {  // GET_PRIORITY_LIST
+          // Apfelkern: with a pid, the entry of that process (memorystatus_priority_entry_t of
+          // XNU's sys/kern_memorystatus.h: pid, priority, user data, limit, state, 24 bytes).
+          // launchd asks for its jobs this way and logs ENOBUFS for an empty answer. No
+          // process is ever ended for memory here, so every one has the default band.
+          const int32_t pid = static_cast<int32_t>(a[1]);
+          if (pid <= 0) {  // the whole list: no entries
+            *out = Sys::ok(0);
+            return true;
+          }
+          if (proc::host_pid_of(pid) < 0) {
+            *out = Sys::fail(d::ESRCH_);
+            return true;
+          }
+          struct { int32_t pid, priority; uint64_t user_data; int32_t limit; uint32_t state; } e{
+              pid, 180 /* JETSAM_PRIORITY_DEFAULT */, 0, -1, 0};
+          if (a[4] < sizeof e) {
+            *out = Sys::fail(d::EINVAL_);
+            return true;
+          }
+          if (!vm::range_in_guest(a[3], sizeof e)) {
+            *out = Sys::fail(d::EFAULT_);
+            return true;
+          }
+          memcpy(gp<uint8_t>(a[3]), &e, sizeof e);
+          *out = Sys::ok(sizeof e);
+          return true;
+        }
         case 3:   // GET_SNAPSHOT
           *out = Sys::ok(0);
           return true;

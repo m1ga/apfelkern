@@ -185,6 +185,20 @@ int main(int argc, char** argv) {
   // coredumpctl. launchd then waits for each crashed program, as the comment above says.
   const struct rlimit no_core = {1, 1};
   if (!getenv("APFELKERN_CORE_DUMPS")) setrlimit(RLIMIT_CORE, &no_core);
+  // Apfelkern: the number of open files. The soft limit goes up to the hard limit. A program that the
+  // desktop starts gets a soft limit of 1024 (systemd's default), and the kernel side keeps
+  // its own descriptors at numbers from 900 and from 2000 (fileport_makeport). Below 2000 no
+  // descriptor could pass in a message: launchd gave diagnosticd no socket, biomed threw an
+  // exception for each message with a descriptor, and usbmuxd ended at its start. The guest
+  // processes inherit the limit.
+  struct rlimit files;
+  if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < files.rlim_max) {
+    files.rlim_cur = files.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &files);
+  }
+  if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < 4096)
+    logf("ikernel: the limit of open files is %llu; descriptors cannot pass between processes below 4096",
+         static_cast<unsigned long long>(files.rlim_cur));
 #endif
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
