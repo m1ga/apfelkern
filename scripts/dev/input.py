@@ -13,7 +13,7 @@ c = sys.argv[1]
 if c == "type":  # type TEXT: the keys of a US keyboard for the text, and Return for a line feed
     def key(u, d): s.sendall(struct.pack("<IIIII", 0x594b4449, 7, u, d, 0)); time.sleep(0.03)
     plain = "abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\b\t -=[]\\#;'`,./"
-    shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\n\x1b\b\t _+{}|~:\"~<>?"
+    shifted = "ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()\n\x1b\b\t _+{}|\0:\"~<>?"  # the key 0x32 has no "~" on a US keyboard
     for ch in " ".join(sys.argv[2:]):
         up = ch in shifted and ch not in plain
         i = (shifted if up else plain).find(ch)

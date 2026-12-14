@@ -782,6 +782,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       case 4: opt = SO_REUSEADDR; break;
       case 8: opt = SO_KEEPALIVE; break;
       case 0x20: opt = SO_BROADCAST; break;
+      // Apfelkern: SO_OOBINLINE. libuv sets it on each stream of a Mac and fails without it.
+      case 0x100: opt = SO_OOBINLINE; break;
       case 0x200: opt = SO_REUSEPORT; break;
       case 0x1001: opt = SO_SNDBUF; break;
       case 0x1002: opt = SO_RCVBUF; break;
@@ -800,15 +802,26 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         if (!get) return Sys::ok();
         policy = true;
         break;
-      default: return Sys::fail(d::ENOPROTOOPT_);
+      default:
+        ILOG(kMissing, "socket option level 0xffff name 0x%x (%s)", opt, g_exe_path);  // Apfelkern
+        return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
   } else if (level == IPPROTO_TCP && opt == 1) {
     opt = TCP_NODELAY;
+  // Apfelkern: the keep-alive options of Darwin (TCP_KEEPALIVE, TCP_KEEPINTVL, TCP_KEEPCNT).
+  // Node sets them on each connection that it keeps open.
+  } else if (level == IPPROTO_TCP && opt == 0x10) {
+    opt = TCP_KEEPIDLE;
+  } else if (level == IPPROTO_TCP && opt == 0x101) {
+    opt = TCP_KEEPINTVL;
+  } else if (level == IPPROTO_TCP && opt == 0x102) {
+    opt = TCP_KEEPCNT;
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
   } else if (!out_if) {
+    ILOG(kMissing, "socket option level %d name 0x%x (%s)", level, opt, g_exe_path);  // Apfelkern
     return Sys::fail(d::ENOPROTOOPT_);
   }
   // Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.

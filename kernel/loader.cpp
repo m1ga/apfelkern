@@ -1151,12 +1151,22 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   while (envp && envp[nenv]) ++nenv;
 
   // Strings at the top, then the pointer block below them.
+  // Apfelkern: the strings go up in memory in the order argv, envp, apple, as XNU puts them.
+  // libuv takes argv[0] to the end of the last argument as one block, and clears it when a
+  // program sets its title (npm does). With the strings in the other order, the size is wrong.
   uint64_t sp = kTop;
+  for (int i = 0; i < argc; ++i) sp -= strlen(argv[i]) + 1;
+  for (int i = 0; i < nenv; ++i) sp -= strlen(envp[i]) + 1;
+  sp -= strlen(exec_apple) + 1;
+  for (int i = 0; i < napple; ++i) sp -= strlen(apple[i]) + 1;
+  const uint64_t strings = sp;
+  uint64_t next = strings;
   auto push_str = [&](const char* s) {
     size_t n = strlen(s) + 1;
-    sp -= n;
-    memcpy(reinterpret_cast<void*>(sp), s, n);
-    return sp;
+    uint64_t at = next;
+    next += n;
+    memcpy(reinterpret_cast<void*>(at), s, n);
+    return at;
   };
   uint64_t* ptrs = static_cast<uint64_t*>(alloca(sizeof(uint64_t) * (argc + nenv + napple + 8)));
   int np = 0;
