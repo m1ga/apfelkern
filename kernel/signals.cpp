@@ -1235,6 +1235,7 @@ bool probe_hit(ucontext_t* uc) {
         logf("  [r%d+%#llx] = %#llx%s%#llx", p.reg, (unsigned long long)p.off, (unsigned long long)v,
              p.off2 != INT64_MIN ? " -> " : " ", (unsigned long long)v2);
       }
+      log_guest_frames(arch::fp(uc));  // the callers (the frame of the probed function is not set up yet)
       vm::write_code(p.addr, &p.orig, 1);
       p.armed = false;
       arch::pc(uc) = p.addr;

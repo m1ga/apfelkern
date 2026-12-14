@@ -3044,12 +3044,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
-        // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order
+        // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order.
+        // Apfelkern: the RoleValue of the container's volumes in the registry, so that a
+        // container with other volumes (the Intel root's) answers its own.
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
-        static const uint16_t kRoles[] = {0x1, 0x40, 0x10, 0x8, 0xC0, 0x100, 0x140};
-        if (idx >= 7) { out.ret = kIOReturnNotFound; return true; }
-        memcpy(obytes.data(), &kRoles[idx], 2);
+        std::vector<int> vols;
+        for (int c : g_nodes[cn.node].children)
+          if (g_nodes[c].cls == "AppleAPFSVolume") vols.push_back(c);
+        const Value* role = idx < vols.size() ? g_nodes[vols[idx]].props.get("RoleValue") : nullptr;
+        if (!role) { out.ret = kIOReturnNotFound; return true; }
+        const uint16_t r = static_cast<uint16_t>(role->num);
+        memcpy(obytes.data(), &r, 2);
       } else if (cls == "com_apple_filesystems_lifs") {
         // Apfelkern: the driver of the file system modules (LiveFS). fskitd makes call 1 at
         // its start and ends when the call fails. No module mounts a volume here, so each

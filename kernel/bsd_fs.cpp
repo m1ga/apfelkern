@@ -26,6 +26,7 @@
 #include <cstring>
 
 #include "darwin.h"
+#include "identity.h"  // Apfelkern: kIntelMacMounts
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
@@ -78,7 +79,21 @@ const Mount kMacMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
+// Apfelkern: the root of an Intel Mac has its volumes on the APFS container disk disk1, as a
+// Mac does (fwprep, intelDiskLayout). The identity names that disk.
+const Mount kIntelMacMounts[] = {
+    {"/", "apfs", "/dev/disk1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
+    {"/dev", "devfs", "devfs", 0x1000 | 0x100000, 0x2000002},
+    {"/System/Volumes/Data", "apfs", "/dev/disk1s2", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000002},
+    {"/System/Volumes/Preboot", "apfs", "/dev/disk1s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000003},
+    {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
+};
+
 const Mount* active_mounts(int* count) {
+  if (d::g_macos_ssv && !strcmp(identity::get().apfs_container, "disk1")) {
+    *count = sizeof kIntelMacMounts / sizeof kIntelMacMounts[0];
+    return kIntelMacMounts;
+  }
   if (d::g_macos_ssv) {
     *count = sizeof kMacMounts / sizeof kMacMounts[0];
     return kMacMounts;

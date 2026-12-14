@@ -67,6 +67,7 @@ func intelTree() *dtNode {
 			{name: "boot-args", value: dtString("")},
 			{name: "boot-file", value: dtString("")},
 			{name: "booter-name", value: dtString("bootbase.efi")},
+			// The System volume: its UUID comes from its name in buildMacRegistry (intelDiskLayout).
 			{name: "boot-uuid", value: dtString(validUUID(macVolumeUUID("disk0s1s1")))},
 			{name: "machine-signature", value: u32(0)},
 		},
@@ -186,6 +187,7 @@ func buildIntelRegistry(kernVersion string) *regNode {
 			})
 		}
 	}
+	intelDiskLayout(reg)
 	addVolumeGroup(reg)
 	nextMinor := uint64(64)
 	completeMedia(reg, &nextMinor)
@@ -199,14 +201,98 @@ func buildIntelRegistry(kernVersion string) *regNode {
 // System volume. With it, the installer puts the system files of a package under
 // /Library/Apple of the Data volume. Without it, the installer moves them into /System,
 // and ikernel refuses that as a Mac does.
+//
+// Every other volume has the zero UUID, which is no group: libAPFS reads the property of
+// each volume of a container (APFSContainerVolumeGroupGetVolumes). Without it, the function
+// fails, and DiskManagement releases its answer twice, which ends storagekitd.
 func addVolumeGroup(n *regNode) {
 	if n.class == "AppleAPFSVolume" {
-		if bsd, _ := n.props.get("BSD Name"); bsd == value(vStr("disk0s1s1")) || bsd == value(vStr("disk0s1s2")) {
+		if bsd, _ := n.props.get("BSD Name"); bsd == value(vStr("disk1s1")) || bsd == value(vStr("disk1s2")) {
 			n.props.set("VolGroupUUID", vStr(validUUID(macVolumeUUID("group"))))
+		} else {
+			n.props.set("VolGroupUUID", vStr("00000000-0000-0000-0000-000000000000"))
 		}
 	}
 	for _, c := range n.children {
 		addVolumeGroup(c)
+	}
+}
+
+// intelContainerDisk is the BSD name of the APFS container disk of an Intel Mac. The
+// identity names it (intelIdentityKeys), so that the mount table of ikernel uses its volumes.
+const intelContainerDisk = "disk1"
+
+// intelDiskLayout gives the disk the layout of an Intel Mac with APFS. The Mac firmware path
+// (buildMacRegistry) has the layout of iDroid: the APFS volumes are disk0s1s1 and so on,
+// under the partition, and the container has the BSD name of the partition. An Intel Mac
+// has the container as a disk of its own, which is the whole disk of its volumes:
+//
+//	disk0 (IOMedia) > disk0s1 (IOMedia, the physical store) > AppleAPFSContainerScheme >
+//	disk1 (AppleAPFSMedia) > AppleAPFSContainer > disk1s1 ... disk1s6 (AppleAPFSVolume)
+//
+// storagekitd finds the physical store of a volume two levels above its whole disk. With
+// disk0 as the whole disk it found none and tried again without end, which kept
+// storagekitd and diskarbitrationd busy. The partition of the iBoot system container is
+// of Apple silicon, so it goes. The volumes keep their UUIDs, which macVolumeUUID made
+// from the old names: the Preboot volume and the installer know them.
+func intelDiskLayout(reg *regNode) {
+	var walk func(n *regNode)
+	walk = func(n *regNode) {
+		if bsd, _ := n.props.get("BSD Name"); n.class == "IOMedia" && bsd == value(vStr("disk0")) {
+			var kids []*regNode
+			for _, part := range n.children {
+				if name, _ := part.props.get("BSD Name"); name == value(vStr("disk0s2")) {
+					continue // the iBoot system container
+				}
+				for i, c := range part.children {
+					if c.class == "AppleAPFSContainer" {
+						part.children[i] = apfsContainerDisk(c, intelContainerDisk)
+					}
+				}
+				kids = append(kids, part)
+			}
+			n.children = kids
+			return
+		}
+		for _, c := range n.children {
+			walk(c)
+		}
+	}
+	walk(reg)
+}
+
+// apfsContainerDisk puts the scheme and the container disk above an AppleAPFSContainer of
+// the Mac firmware path, and names its volumes after the container disk.
+func apfsContainerDisk(container *regNode, disk string) *regNode {
+	content, _ := container.props.get("Content")
+	uuid, _ := container.props.get("UUID")
+	container.props.del("BSD Name")
+	container.props.del("Content")
+	rename := func(n *regNode, name string) {
+		n.props.set("BSD Name", vStr(name))
+	}
+	for i, vol := range container.children {
+		name := fmt.Sprintf("%ss%d", disk, i+1)
+		rename(vol, name)
+		for j, snap := range vol.children {
+			rename(snap, fmt.Sprintf("%ss%d", name, j+1))
+		}
+	}
+	media := &regNode{
+		name: "AppleAPFSMedia", class: "AppleAPFSMedia",
+		chain:  []string{"AppleAPFSMedia", "IOMedia", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: container.id + 0x800,
+		props: vDict{
+			{"BSD Name", vStr(disk)}, {"Whole", vBool(true)}, {"Leaf", vBool(false)},
+			{"Content", content}, {"Content Hint", content}, {"UUID", uuid},
+			{"Size", vNum(128 << 30)}, {"Writable", vBool(true)},
+		},
+		children: []*regNode{container},
+	}
+	return &regNode{
+		name: "AppleAPFSContainerScheme", class: "AppleAPFSContainerScheme",
+		chain:  []string{"AppleAPFSContainerScheme", "IOPartitionScheme", "IOStorage", "IOService", "IORegistryEntry", "OSObject"},
+		planes: 1, id: container.id + 0x801, children: []*regNode{media},
 	}
 }
 
@@ -427,18 +513,20 @@ func installIntelRegistry(root string) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
+	// Apfelkern keys of the identity: the kernel the root was made for, and the disk of its
+	// volumes (intelDiskLayout).
+	path := filepath.Join(dir, identityFile)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
 	version, release := intelKernelVersion(root)
 	if version != "" {
-		// Apfelkern keys of the identity: the kernel the root was made for.
-		path := filepath.Join(dir, identityFile)
-		b, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
 		b = append(b, fmt.Sprintf("kern_version=%s\nos_release=%s\n", version, release)...)
-		if err := writeFileAtomic(path, b); err != nil {
-			return err
-		}
+	}
+	b = append(b, "apfs_container="+intelContainerDisk+"\n"...)
+	if err := writeFileAtomic(path, b); err != nil {
+		return err
 	}
 	return writeRegistryAndStamp(dir, nodeValue(buildIntelRegistry(version)), stampFor(dt))
 }

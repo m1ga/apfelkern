@@ -167,14 +167,49 @@ func TestIntelRegistry(t *testing.T) {
 		t.Fatalf("platform classes %v", classes)
 	}
 	// What launchd's first boot task mounts by.
-	for _, name := range []string{"disk0", "disk0s1", "disk0s1s1", "disk0s1s2", "disk0s1s4"} {
+	for _, name := range []string{"disk0", "disk0s1", "disk1", "disk1s1", "disk1s2", "disk1s4"} {
 		if !bsd[name] {
 			t.Fatalf("no %s in the registry", name)
 		}
 	}
-	// The System volume and the Data volume are one group, and no other volume is in it.
-	if len(group) != 2 || group["disk0s1s1"] == nil || group["disk0s1s1"] != group["disk0s1s2"] {
+	// The System volume and the Data volume are one group, and no other volume is in it:
+	// each other volume has the zero UUID.
+	zero := value(vStr("00000000-0000-0000-0000-000000000000"))
+	grouped := 0
+	for name, g := range group {
+		if g != zero {
+			grouped++
+		} else if name == "disk1s1" || name == "disk1s2" {
+			t.Errorf("%s has no group", name)
+		}
+	}
+	if grouped != 2 || group["disk1s1"] == nil || group["disk1s1"] != group["disk1s2"] {
 		t.Fatalf("volume group %v", group)
+	}
+	// Each BSD name is of one medium. The whole disk of the volumes is the container disk, and
+	// two levels above it is the physical store, as storagekitd looks for it (intelDiskLayout).
+	names := map[string]int{}
+	var above func(n *regNode, up []*regNode)
+	above = func(n *regNode, up []*regNode) {
+		if v, _ := n.props.get("BSD Name"); v != nil {
+			names[string(v.(vStr))]++
+			if v == value(vStr("disk1")) {
+				if w, _ := n.props.get("Whole"); w != value(vBool(true)) || len(up) < 2 || up[len(up)-1].class != "AppleAPFSContainerScheme" {
+					t.Errorf("disk1: whole %v, parent %v", w, up[len(up)-1].class)
+				} else if store, _ := up[len(up)-2].props.get("BSD Name"); store != value(vStr("disk0s1")) {
+					t.Errorf("the physical store of disk1 is %v", store)
+				}
+			}
+		}
+		for _, c := range n.children {
+			above(c, append(up, n))
+		}
+	}
+	above(reg, nil)
+	for name, count := range names {
+		if count != 1 {
+			t.Errorf("%d media have the BSD name %s", count, name)
+		}
 	}
 	// Each medium has what diskarbitrationd needs: the properties, an icon and a drive.
 	var media int
