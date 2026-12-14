@@ -588,74 +588,55 @@ void patch_shared_cache_fast_svc() {
 //   +19  jmp *ENTRY(%rip)               the entry's address is in the page's first 8 bytes
 // The trampolines are in the hole after the main file's text, which the cache leaves
 // empty up to its next mapping and which is within a jump's reach of both images.
-void patch_shared_cache_fast_syscall() {
-  if (getenv("APFELKERN_NO_FAST_SYSCALL")) return;
-  const uint64_t base = g_cache.base;
-  if (!base) return;
-  uint32_t images[2];  // imagesOffset, imagesCount
-  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
-  if (images[1] > 20000) return;
-  uint32_t maps[2];  // mappingOffset, mappingCount
-  memcpy(maps, reinterpret_cast<const void*>(base + 0x10), sizeof maps);
-  if (maps[1] < 2) return;
-  struct { uint64_t addr, size, file_off; uint32_t max_prot, init_prot; } text, after;
-  memcpy(&text, reinterpret_cast<const void*>(base + maps[0]), sizeof text);
-  memcpy(&after, reinterpret_cast<const void*>(base + maps[0] + sizeof text), sizeof after);
+struct SyscallSite { uint64_t start, end; uint8_t first[5]; };
 
-  struct Site { uint64_t start, end; uint8_t first[5]; };
-  std::vector<Site> sites;
-  for (uint32_t idx = 0; idx < images[1]; ++idx) {
-    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
-    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
-    const char* name = reinterpret_cast<const char*>(base + info.path_offset);
-    if (strcmp(name, "/usr/lib/system/libsystem_kernel.dylib") != 0 && strcmp(name, "/usr/lib/dyld") != 0) continue;
-    uint32_t mh[8];
-    memcpy(mh, reinterpret_cast<const void*>(info.address), sizeof mh);
-    if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) continue;
-    const uint8_t* cmds = reinterpret_cast<const uint8_t*>(info.address + 32);
-    for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
-      uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
-      if (len < 8 || len > mh[5] - at) break;
-      if (cmd == 0x19 && len >= 72 && (rd<uint32_t>(cmds + at + 60) & 4)) {  // LC_SEGMENT_64, executable
-        uint32_t nsects = rd<uint32_t>(cmds + at + 64);
-        for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
-          const uint8_t* sect = cmds + at + 72 + s * 80;
-          uint64_t saddr = rd<uint64_t>(sect + 32), ssize = rd<uint64_t>(sect + 40);
-          if (!(rd<uint32_t>(sect + 64) & 0x80000400u) || ssize < 16) continue;  // instructions
-          const auto* b = reinterpret_cast<const uint8_t*>(saddr);
-          for (uint64_t i = 8; i + 3 <= ssize; ++i) {
-            if (b[i] != 0x0f || b[i + 1] != 0x05 || (b[i + 2] != 0x73 && b[i + 2] != 0xc3)) continue;
-            Site site{0, saddr + i + 2, {0x90, 0x90, 0x90, 0x90, 0x90}};
-            uint32_t number = 1;  // not known: neither of the two kept on the signal path
-            if (b[i - 3] == 0x49 && b[i - 2] == 0x89 && b[i - 1] == 0xca) {
-              site.start = saddr + i - 3;
-              memcpy(site.first, b + i - 3, 3);
-              if (b[i - 8] == 0xb8) number = rd<uint32_t>(b + i - 7);
-            } else if (b[i - 5] == 0xb8) {
-              site.start = saddr + i - 5;
-              memcpy(site.first, b + i - 5, 5);
-              number = rd<uint32_t>(b + i - 4);
-            } else {
-              continue;
-            }
-            if (number == 0x20000b8 /* sigreturn */ || number == 0x2000000 /* syscall */) continue;
-            sites.push_back(site);
+// The rewritable `syscall` sites in the code sections of the Mach-O image at `image`.
+void find_syscall_sites(uint64_t image, std::vector<SyscallSite>& sites) {
+  uint32_t mh[8];
+  memcpy(mh, reinterpret_cast<const void*>(image), sizeof mh);
+  if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) return;
+  const uint8_t* cmds = reinterpret_cast<const uint8_t*>(image + 32);
+  for (uint32_t at = 0, k = 0; k < mh[4] && at + 8 <= mh[5]; ++k) {
+    uint32_t cmd = rd<uint32_t>(cmds + at), len = rd<uint32_t>(cmds + at + 4);
+    if (len < 8 || len > mh[5] - at) break;
+    if (cmd == 0x19 && len >= 72 && (rd<uint32_t>(cmds + at + 60) & 4)) {  // LC_SEGMENT_64, executable
+      uint32_t nsects = rd<uint32_t>(cmds + at + 64);
+      for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80ull <= len; ++s) {
+        const uint8_t* sect = cmds + at + 72 + s * 80;
+        uint64_t saddr = rd<uint64_t>(sect + 32), ssize = rd<uint64_t>(sect + 40);
+        if (!(rd<uint32_t>(sect + 64) & 0x80000400u) || ssize < 16) continue;  // instructions
+        const auto* b = reinterpret_cast<const uint8_t*>(saddr);
+        for (uint64_t i = 8; i + 3 <= ssize; ++i) {
+          if (b[i] != 0x0f || b[i + 1] != 0x05 || (b[i + 2] != 0x73 && b[i + 2] != 0xc3)) continue;
+          SyscallSite site{0, saddr + i + 2, {0x90, 0x90, 0x90, 0x90, 0x90}};
+          uint32_t number = 1;  // not known: neither of the two kept on the signal path
+          if (b[i - 3] == 0x49 && b[i - 2] == 0x89 && b[i - 1] == 0xca) {
+            site.start = saddr + i - 3;
+            memcpy(site.first, b + i - 3, 3);
+            if (b[i - 8] == 0xb8) number = rd<uint32_t>(b + i - 7);
+          } else if (b[i - 5] == 0xb8) {
+            site.start = saddr + i - 5;
+            memcpy(site.first, b + i - 5, 5);
+            number = rd<uint32_t>(b + i - 4);
+          } else {
+            continue;
           }
+          if (number == 0x20000b8 /* sigreturn */ || number == 0x2000000 /* syscall */) continue;
+          sites.push_back(site);
         }
       }
-      at += len;
     }
+    at += len;
   }
-  if (sites.empty()) return;
+}
 
-  const uint64_t tramp = vm::round_up(text.addr + text.size), tramp_len = vm::round_up(32 + sites.size() * 32);
-  const uint64_t dyn = g_cache.dynamic_offset ? base + g_cache.dynamic_offset : 0;
-  bool fits = tramp + tramp_len <= after.addr && !(dyn && dyn < tramp + tramp_len && tramp < dyn + g_cache.dynamic_size);
-  for (const Site& site : sites) fits = fits && tramp + tramp_len - site.start < 0x7ff00000ull && site.start < tramp;
-  if (!fits || g_nro_ranges >= kMaxRoRanges) {
-    logf("ikernel: no room for the fast system call trampolines: every call takes the signal");
-    return;
-  }
+uint64_t fast_syscall_tramp_len(size_t nsites) { return vm::round_up(32 + nsites * 32); }
+
+// Writes the trampolines for `sites` at `tramp` (fast_syscall_tramp_len bytes, free) and
+// rewrites each site to jump to its trampoline. Every site must be below `tramp` and within
+// a jump's reach of its end.
+void emit_fast_syscall(const std::vector<SyscallSite>& sites, uint64_t tramp) {
+  const uint64_t tramp_len = fast_syscall_tramp_len(sites.size());
   auto* t = static_cast<uint8_t*>(mmap(reinterpret_cast<void*>(tramp), tramp_len, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0));
   if (t == MAP_FAILED) fatal("fast system call trampolines: %s", strerror(errno));
@@ -677,7 +658,6 @@ void patch_shared_cache_fast_syscall() {
     memset(p + 25, 0xcc, 7);
   }
   if (mprotect(t, tramp_len, PROT_READ | PROT_EXEC) != 0) fatal("fast system call trampolines: %s", strerror(errno));
-  g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
   for (size_t n = 0; n < sites.size(); ++n) {
     uint8_t jump[7] = {0xe9, 0, 0, 0, 0, 0x90, 0x90};
     const int32_t rel = static_cast<int32_t>(tramp + 32 + n * 32 - (sites[n].start + 5));
@@ -685,7 +665,83 @@ void patch_shared_cache_fast_syscall() {
     if (!vm::write_code(sites[n].start, jump, sites[n].end - sites[n].start))
       fatal("fast system call site %#llx: %s", (unsigned long long)sites[n].start, strerror(errno));
   }
+}
+
+bool sites_reach(const std::vector<SyscallSite>& sites, uint64_t tramp, uint64_t tramp_len) {
+  for (const SyscallSite& site : sites)
+    if (!(site.start < tramp && tramp + tramp_len - site.start < 0x7ff00000ull)) return false;
+  return true;
+}
+
+// The address of the image `name` in the cache whose main file starts at `base`, or 0.
+// Only the first `len` bytes of the file are read (a mapping of the guest can be shorter).
+uint64_t cache_image(uint64_t base, const char* name, uint64_t len = ~0ull) {
+  uint32_t images[2];  // imagesOffset, imagesCount
+  memcpy(images, reinterpret_cast<const void*>(base + 0x1c0), sizeof images);
+  if (images[1] > 20000 || images[0] + images[1] * 32ull > len) return 0;
+  const size_t name_len = strlen(name) + 1;
+  for (uint32_t idx = 0; idx < images[1]; ++idx) {
+    struct { uint64_t address, mod_time, inode; uint32_t path_offset, pad; } info;
+    memcpy(&info, reinterpret_cast<const void*>(base + images[0] + idx * sizeof info), sizeof info);
+    if (info.path_offset + name_len > len) continue;
+    if (memcmp(reinterpret_cast<const char*>(base + info.path_offset), name, name_len) == 0) return info.address;
+  }
+  return 0;
+}
+
+void patch_shared_cache_fast_syscall() {
+  if (getenv("APFELKERN_NO_FAST_SYSCALL")) return;
+  const uint64_t base = g_cache.base;
+  if (!base) return;
+  uint32_t maps[2];  // mappingOffset, mappingCount
+  memcpy(maps, reinterpret_cast<const void*>(base + 0x10), sizeof maps);
+  if (maps[1] < 2) return;
+  struct { uint64_t addr, size, file_off; uint32_t max_prot, init_prot; } text, after;
+  memcpy(&text, reinterpret_cast<const void*>(base + maps[0]), sizeof text);
+  memcpy(&after, reinterpret_cast<const void*>(base + maps[0] + sizeof text), sizeof after);
+
+  std::vector<SyscallSite> sites;
+  for (const char* name : {"/usr/lib/system/libsystem_kernel.dylib", "/usr/lib/dyld"})
+    if (uint64_t image = cache_image(base, name)) find_syscall_sites(image, sites);
+  if (sites.empty()) return;
+
+  const uint64_t tramp = vm::round_up(text.addr + text.size), tramp_len = fast_syscall_tramp_len(sites.size());
+  const uint64_t dyn = g_cache.dynamic_offset ? base + g_cache.dynamic_offset : 0;
+  bool fits = tramp + tramp_len <= after.addr && !(dyn && dyn < tramp + tramp_len && tramp < dyn + g_cache.dynamic_size);
+  fits = fits && sites_reach(sites, tramp, tramp_len);
+  if (!fits || g_nro_ranges >= kMaxRoRanges) {
+    logf("ikernel: no room for the fast system call trampolines: every call takes the signal");
+    return;
+  }
+  emit_fast_syscall(sites, tramp);
+  g_ro_ranges[g_nro_ranges++] = {tramp, tramp + tramp_len};
   ILOG(kLoad, "fast system calls: %zu sites, trampolines at %#llx", sites.size(), (unsigned long long)tramp);
+}
+
+// The main file of a cache that the guest maps itself (dyld_sim maps the cache of the iOS
+// simulator), and whether its libsystem_kernel is rewritten.
+uint64_t g_guest_cache_base = 0;
+bool g_guest_cache_done = false;
+
+// True when [lo, hi) is only addresses that the host reserved with no access and with no
+// file (the hole of a cache, between its mappings), or trampolines of an earlier rewrite: a
+// program that xpcproxy starts in place keeps the high range of the old one.
+bool only_reserved(uint64_t lo, uint64_t hi) {
+  FILE* f = fopen("/proc/self/maps", "re");
+  if (!f) return false;
+  char line[512];
+  uint64_t covered = lo;
+  bool ok = true;
+  while (ok && covered < hi && fgets(line, sizeof line, f)) {
+    unsigned long long a, b, ino;
+    char perms[8];
+    if (sscanf(line, "%llx-%llx %7s %*s %*s %llu", &a, &b, perms, &ino) != 4) continue;
+    if (b <= covered || a >= hi) continue;
+    if (a > covered || ino != 0 || (strcmp(perms, "---p") != 0 && strcmp(perms, "r-xp") != 0)) ok = false;
+    covered = b;
+  }
+  fclose(f);
+  return ok && covered >= hi;
 }
 #endif
 
@@ -875,6 +931,52 @@ void reset_and_map_shared_cache(const char* guest_dir) {
   vm::clear_ro_cache_dirty();
   map_shared_cache(guest_dir);
 }
+
+#ifdef __x86_64__
+// Apfelkern: dyld_sim maps the shared cache of the iOS simulator itself, file by file, with
+// mmap. Its libsystem_kernel has the same stubs as the one of macOS, and without a rewrite
+// each system call of a simulator process takes the signal. When the guest maps the main
+// file of a cache, this remembers where its libsystem_kernel is. When it maps the text of
+// the file that holds that image, the stubs are rewritten as in patch_shared_cache_fast_syscall.
+// The trampolines go at the end of the hole after that text, below the file's next mapping.
+// dyld_sim maps the cache before it starts a second thread, so no thread runs the code.
+namespace {
+uint64_t g_guest_kernel_image = 0;
+}
+
+void note_code_mapping(uint64_t addr, uint64_t len, uint64_t off) {
+  if (off != 0 || len < vm::kPage || memcmp(reinterpret_cast<const void*>(addr), "dyld_v1 ", 8) != 0) return;
+  if (getenv("APFELKERN_NO_FAST_SYSCALL")) return;
+  uint32_t maps[2], images[2];  // mappingOffset, mappingCount; imagesOffset, imagesCount
+  memcpy(maps, reinterpret_cast<const void*>(addr + 0x10), sizeof maps);
+  memcpy(images, reinterpret_cast<const void*>(addr + 0x1c0), sizeof images);
+  if (maps[1] < 2 || maps[0] + 64ull > len) return;
+  struct { uint64_t addr, size, file_off; uint32_t max_prot, init_prot; } text, after;
+  memcpy(&text, reinterpret_cast<const void*>(addr + maps[0]), sizeof text);
+  memcpy(&after, reinterpret_cast<const void*>(addr + maps[0] + sizeof text), sizeof after);
+  // dyld_sim also maps a cache file where the file does not say: only the text of a cache at
+  // its own address is rewritten.
+  if (text.addr != addr || text.file_off != 0) return;
+  if (images[1]) g_guest_kernel_image = cache_image(addr, "/usr/lib/system/libsystem_kernel.dylib", len);
+  const uint64_t image = g_guest_kernel_image;
+  if (!image || text.size > len || image < addr || image >= addr + text.size) return;
+  g_guest_kernel_image = 0;
+
+  std::vector<SyscallSite> sites;
+  find_syscall_sites(image, sites);
+  if (sites.empty()) return;
+  const uint64_t tramp_len = fast_syscall_tramp_len(sites.size());
+  const uint64_t tramp = vm::round_down(after.addr - tramp_len);
+  if (after.addr <= text.addr + text.size || tramp < vm::round_up(text.addr + text.size) ||
+      !sites_reach(sites, tramp, tramp_len) || !only_reserved(tramp, tramp + tramp_len)) {
+    logf("ikernel: no room for the fast system call trampolines of a mapped cache");
+    return;
+  }
+  emit_fast_syscall(sites, tramp);
+  ILOG(kLoad, "fast system calls of a mapped cache: %zu sites, trampolines at %#llx", sites.size(),
+       (unsigned long long)tramp);
+}
+#endif
 
 void rewrite_tpidrro(uint64_t addr, uint64_t len) {
 #ifdef __x86_64__

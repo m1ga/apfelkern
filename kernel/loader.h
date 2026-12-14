@@ -49,6 +49,11 @@ struct Image {
 int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
+#ifdef __x86_64__
+// Apfelkern: the guest mapped code from a file at addr (len bytes, file offset off). If it is
+// the shared cache of the iOS simulator, rewrites its system call stubs (loader.cpp).
+void note_code_mapping(uint64_t addr, uint64_t len, uint64_t off);
+#endif
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
 // Apfelkern: EBADARCH (86) when the host file is Mach-O with no code for this processor, as

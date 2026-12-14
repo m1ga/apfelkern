@@ -432,6 +432,9 @@ Sys do_mmap(const uint64_t* a) {
       loader::rewrite_tpidrro(addr, (in_file < len ? in_file : len) & ~3ull);
     }
     mprotect(r, len, prot);
+#ifdef __x86_64__
+    loader::note_code_mapping(addr, len, static_cast<uint64_t>(off));  // Apfelkern: fast system calls
+#endif
   }
   vm::mark(addr, len, true);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
