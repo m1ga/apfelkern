@@ -116,6 +116,9 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Apfelkern: true and the pages marked as used if all of [addr, addr+len) was free, in one
+// step under the lock of the page bitmap.
+bool claim(uint64_t addr, uint64_t len);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
 uint64_t mapped_bytes();
 

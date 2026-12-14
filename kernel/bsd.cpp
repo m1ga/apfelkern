@@ -370,7 +370,7 @@ Sys do_mmap(const uint64_t* a) {
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
-  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
+  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::claim(addr, len))) {  // Apfelkern: claim, not is_free
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
 #ifdef __x86_64__
     // Apfelkern: two cases that macOS serves from its 47-bit address space.

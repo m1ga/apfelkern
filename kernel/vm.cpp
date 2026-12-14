@@ -270,6 +270,19 @@ bool is_free(uint64_t addr, uint64_t len) {
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
+// Apfelkern: is_free and mark in one step, under the lock. With the two calls apart, a
+// thread that allocated between them got the same pages: libmalloc of SWBBuildService grew a
+// block in place with a fixed vm_map while another thread allocated, both owned the pages,
+// and the release of the grown block took the other thread's memory away.
+bool claim(uint64_t addr, uint64_t len) {
+  if (!range_in_guest(addr, len) || !in_alloc_range(addr, len)) return false;
+  Guard g;
+  uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
+  if (n == 0 || first_used_in_range(p, n) != UINT64_MAX) return false;
+  set_range(p, n, true);
+  return true;
+}
+
 uint64_t mapped_bytes() {
   constexpr uint64_t kNestingPages = (kNestingEnd - kNestingStart) / kPage;
   uint64_t used = g_used_pages.load(std::memory_order_relaxed);
@@ -402,13 +415,15 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 #endif
   } else if (!range_in_guest(addr, len)) {
     return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-  } else if (!(flags & 0x4000) && !is_free(addr, len)) {
+  } else if (!(flags & 0x4000) && !claim(addr, len)) {  // Apfelkern: claim, not is_free
     return 3;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
-  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+  if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+    if (!(flags & 0x4000)) mark(addr, len, false);  // Apfelkern: the claim of a fixed map
     return 3;
+  }
   mark(addr, len, true);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,
