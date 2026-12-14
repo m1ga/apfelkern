@@ -449,3 +449,59 @@ func TestIntelEDID(t *testing.T) {
 		t.Errorf("detailed timing %dx%d", w, h)
 	}
 }
+
+func TestKeepIntelJobs(t *testing.T) {
+	root := t.TempDir()
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentKey := intelDisabledAgents["com.apple.wifi.WiFiAgent"]
+	keptKey := intelKeptDaemons["com.apple.mobileassetd"]
+	write := func(path string, doc map[string]any) {
+		raw, err := plist.Marshal(doc, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := map[string]any{"Label": "com.apple.wifi.WiFiAgent"}
+	kept := map[string]any{"Label": "com.apple.mobileassetd"}
+	write(cachePath+".orig", map[string]any{"LaunchDaemons": map[string]any{agentKey: agent, keptKey: kept}})
+	write(cachePath, map[string]any{"LaunchDaemons": map[string]any{agentKey: agent}})
+	write(filepath.Join(root, agentKey), agent)
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(keptKey)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for run := 0; run < 2; run++ {
+		if err := keepIntelJobs(root); err != nil {
+			t.Fatalf("run %d: %v", run, err)
+		}
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	jobs, _ := doc["LaunchDaemons"].(map[string]any)
+	if _, ok := jobs[agentKey]; ok {
+		t.Error("the cache still has WiFiAgent")
+	}
+	if _, ok := jobs[keptKey]; !ok {
+		t.Error("the cache has no mobileassetd")
+	}
+	if _, err := os.Stat(filepath.Join(root, agentKey)); !os.IsNotExist(err) {
+		t.Errorf("the job file of WiFiAgent: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, keptKey)); err != nil {
+		t.Errorf("the job file of mobileassetd: %v", err)
+	}
+}

@@ -20,9 +20,20 @@ var intelKeptDaemons = map[string]string{
 	"com.apple.mobileassetd": "/System/Library/LaunchDaemons/com.apple.mobileassetd.plist",
 }
 
+// The agents that an Intel root does not run. The value is the key of the job in the cache
+// of launchd, which is also the path of its file.
+//
+// Each one ends at its start, because the daemon of its hardware does not run
+// (macDisabledDaemons: wifid, bluetoothd). A client calls its Mach service again, and launchd
+// starts it every 10 seconds without end.
+var intelDisabledAgents = map[string]string{
+	"com.apple.wifi.WiFiAgent":        "/System/Library/LaunchAgents/com.apple.wifi.WiFiAgent.plist",
+	"com.apple.BTServer.cloudpairing": "/System/Library/LaunchAgents/com.apple.cloudpaird.plist",
+}
+
 // keepIntelJobs puts the jobs of intelKeptDaemons back: into the cache of launchd from the
-// copy that pruneMacLaunchd kept, and into the folder of the job files. A second run changes
-// nothing.
+// copy that pruneMacLaunchd kept, and into the folder of the job files. It takes the jobs of
+// intelDisabledAgents out of both. A second run changes nothing.
 func keepIntelJobs(root string) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	read := func(path string) (map[string]any, error) {
@@ -71,6 +82,15 @@ func keepIntelJobs(root string) error {
 			if err := os.WriteFile(file, b, 0o444); err != nil {
 				return err
 			}
+		}
+	}
+	for _, key := range intelDisabledAgents {
+		if _, have := jobs[key]; have {
+			delete(jobs, key)
+			changed = true
+		}
+		if err := os.Remove(filepath.Join(root, key)); err != nil && !os.IsNotExist(err) {
+			return err
 		}
 	}
 	if !changed {
