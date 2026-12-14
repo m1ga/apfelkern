@@ -17,10 +17,13 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "entry_maps.h"
 #include "ipc.h"
 #include "log.h"
+#include "maps_reader.h"
 #include "path.h"
 #include "proc.h"
+#include "region_notes.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
@@ -38,6 +41,7 @@ struct Entry {
   int32_t owner;   // host pid of the process that made it
   int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
   uint64_t size;
+  Ledger ledger;   // what mach_memory_entry_ownership may give away (memobj.h)
 };
 
 constexpr int kEntries = 4096;
@@ -85,6 +89,8 @@ struct LocalMap {
   bool shared;        // true => MAP_SHARED on mutable mem-<entry_id>
   bool immutable;     // true => entry_id is an immutable CoW snapshot
 };
+
+RegionNotes g_regions;
 
 constexpr int kLocalMaps = 512;
 LocalMap g_local[kLocalMaps];
@@ -216,6 +222,7 @@ bool insert_slot_locked(const LocalMap& m) {
 // allocate a slot for the surviving right tail, unprotects that tail so no writable page
 // is ever left write-protected without a LocalMap entry.
 void remove_overlap_locked(uint64_t lo, uint64_t hi) {
+  g_regions.forget(lo, hi);  // (what comes there instead is mapped over it directly)
   if (hi <= lo || g_local_used == 0) return;
   for (int i = g_local_used - 1; i >= 0; --i) {
     if (i >= g_local_used) continue;
@@ -287,8 +294,6 @@ void collect() {
   memset(mapped, 0, sizeof mapped);
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
-  static thread_local char chunk[64 << 10];
-  static thread_local char line[1024];
   bool complete = true;
   for (int k = 0; k < n && complete; ++k) {
     char p[64];
@@ -299,29 +304,7 @@ void collect() {
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    size_t ll = 0;
-    ssize_t got;
-    while ((got = read(fd, chunk, sizeof chunk)) > 0) {
-      for (ssize_t j = 0; j < got; ++j) {
-        if (chunk[j] != '\n') {
-          if (ll < sizeof line - 1) line[ll++] = chunk[j];
-          continue;
-        }
-        line[ll] = 0;
-        ll = 0;
-        if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-          int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-          if (id > 0 && id < kEntries) mapped[id] = true;
-        }
-      }
-    }
-    if (ll > 0) {
-      line[ll] = 0;
-      if (const char* m = strstr(line, "/.ikernel-shm/mem-")) {
-        int id = atoi(m + strlen("/.ikernel-shm/mem-"));
-        if (id > 0 && id < kEntries) mapped[id] = true;
-      }
-    }
+    complete = mark_mapped_entries(mapped, [fd](char* buf, size_t n) { return read(fd, buf, n); });
     close(fd);
   }
   int freed = 0;
@@ -419,7 +402,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
   return false;
 }
 
-int new_backing(uint64_t len, int* index, bool immutable) {
+int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
   if (g->collect_at && g->used >= g->collect_at) reclaim_dead_remote();
   int idx;
   {
@@ -430,7 +413,7 @@ int new_backing(uint64_t len, int* index, bool immutable) {
     for (int pass = 0; pass < 2 && idx < 0; ++pass) {
       for (int i = 1; i < kEntries; ++i)
         if (!g->entries[i].used) {
-          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len};
+          g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len, ledger};
           idx = i;
           break;
         }
@@ -875,6 +858,42 @@ int entry_backing_maps(uint64_t addr) {
 
 void init() { ensure_table(); }
 
+namespace {
+
+// The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
+// reservation counts as unmapped).
+bool host_region(uint64_t at, Region* out) {
+  const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  MapsReader reader(at, vm::kGuestLo, vm::kGuestHi);
+  bool found = false;
+  for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
+    found = reader.take(g_maps_chunk, static_cast<size_t>(got));
+  close(fd);
+  if (found) *out = {reader.lo, reader.hi, reader.offset, logical_prot(reader.lo, reader.prot), reader.shared};
+  return found;
+}
+
+bool noted_region(uint64_t at, Region* out) {
+  Region r{};
+  if (!g_regions.find(at, &r.lo, &r.hi)) return false;
+  r.prot = PROT_READ | PROT_WRITE;
+  *out = r;
+  return true;
+}
+
+}  // namespace
+
+bool region(uint64_t at, Region* out) {
+  if (noted_region(at, out)) return true;
+  if (!host_region(at, out)) return false;
+  // The host may have joined a noted block with its neighbours: the rest of that mapping is a region
+  // of its own, or the blocks would be met twice by who goes from region to region.
+  if (out->lo > at && noted_region(out->lo, out)) return true;
+  g_regions.clip(out->lo > at ? out->lo : at, &out->lo, &out->hi);
+  return true;
+}
+
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
 void port_gone(uint64_t index) {
@@ -919,8 +938,12 @@ bool prepare_write(uint64_t addr, uint64_t len) {
   return changed;
 }
 
+void note_region(uint64_t addr, uint64_t len) { g_regions.add(addr, addr + vm::round_up(len)); }
+void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + len); }
+
 void on_unmap(uint64_t addr, uint64_t len) {
   if (!len) return;
+  g_regions.forget(addr, addr + len);
   uint64_t u0 = addr, u1 = addr + len;
   if (g && u0 < kRemoteHi && u1 > kRemoteLo) {
     int self_task = ipc::current_task();
@@ -996,6 +1019,7 @@ void on_unmap(uint64_t addr, uint64_t len) {
 
 void on_protect(uint64_t addr, uint64_t len, int new_prot) {
   if (!len) return;
+  g_regions.forget(addr, addr + len);  // (the host may yet refuse it: its map answers from now on)
   if (!(new_prot & PROT_READ) && addr < kRemoteHi && addr + len > kRemoteLo)
     invalidate_completed_remote(addr, addr + len);
   if (g_local_count.load(std::memory_order_relaxed) == 0) return;
@@ -1043,6 +1067,7 @@ void on_protect(uint64_t addr, uint64_t len, int new_prot) {
 void reset_local() {
   // Called during exec (single-threaded after fork): clear the spinlocks directly in case
   // another parent thread held them at the moment of fork(), matching vm::reset().
+  g_regions.reset(false);
   g_local_lock.clear(std::memory_order_relaxed);
   memset(g_local, 0, sizeof g_local);
   g_local_used = 0;
@@ -1056,6 +1081,7 @@ void reset_local() {
 }
 
 void reset_lock_after_fork() {
+  g_regions.reset(true);
   g_local_lock.clear(std::memory_order_relaxed);
   g_completed_lock.clear(std::memory_order_relaxed);
   memset(g_completed, 0, sizeof g_completed);
@@ -1262,7 +1288,11 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   }
 
   int idx = -1;
-  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy);
+  const Ledger ledger = !named_create                    ? Ledger::kNone
+                        : (permission & 0x040000 /*PURGABLE*/) ? Ledger::kPurgeable
+                        : (permission & 0x002000 /*LEDGER_TAGGED*/) ? Ledger::kTagged
+                                                                    : Ledger::kNone;
+  int fd = new_backing(len, &idx, /*immutable=*/!named_create && want_copy, ledger);
   if (fd < 0) return 6;  // KERN_RESOURCE_SHORTAGE
 
   if (!named_create) {
@@ -1315,6 +1345,13 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   ILOG(kVm, "memory entry %d: %#llx bytes (flags %#x) from %#llx", idx, (unsigned long long)len, permission,
        (unsigned long long)offset);
   return 0;
+}
+
+Ledger ledger_of(uint64_t index) {
+  ensure_table();
+  shm::Hold h(g->lock);
+  if (index == 0 || index >= kEntries || !g->entries[index].used) return Ledger::kNone;
+  return g->entries[index].ledger;
 }
 
 int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,

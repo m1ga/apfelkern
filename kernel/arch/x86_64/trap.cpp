@@ -80,7 +80,7 @@ const char* mach_name(int n) {
   return "?";
 }
 
-void dispatch(ucontext_t* uc) {
+static void call(ucontext_t* uc) {
   // Probes go in once the program is past its start (dyld maps over the cache's pages).
   probe_tick();
   Ctx c{uc, current_thread()};
@@ -191,6 +191,14 @@ void dispatch(ucontext_t* uc) {
     arch::result2(uc) = r.v1;
     arch::flags(uc) &= ~arch::kCarry;
   }
+}
+
+// Every system call of the guest. A thread of a process that ends, by another one's doing, neither
+// begins one nor gets back from it (iDroid c8d62df kernel/trap.cpp).
+void dispatch(ucontext_t* uc) {
+  proc::stay_if_ending();
+  call(uc);
+  proc::stay_if_ending();
 }
 
 void guest_crashed(int sig) {

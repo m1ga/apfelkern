@@ -52,6 +52,8 @@ struct ThreadHost {
   uint64_t restart_x0;
   uint64_t restart_x16;
   uint64_t restart_pstate;
+  // Stable IPC key of this thread's kThread port (restores send rights without leaking ports).
+  uint64_t thread_port_key;
 };
 #ifdef __x86_64__  // Apfelkern: the offsets arch/x86_64/entry.S uses
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
@@ -115,10 +117,16 @@ int thread_resume_port(uint32_t port);
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
 // Apfelkern: the thread ports of the threads of this process that run guest code, for
-// task_threads. Returns the number written. thread_ids_port gives the thread id and the
-// thread pointer of one of them for thread_info.
+// task_threads. Returns the number written.
 int live_thread_ports(uint32_t* out, int cap);
-bool thread_ids_port(uint32_t port, uint64_t* tid, uint64_t* tsd);
+// Mach thread_info on a thread of this process named by its thread port:
+// THREAD_BASIC_INFO (3, 10 words), THREAD_IDENTIFIER_INFO (4, 6 words; leaves *count
+// unchanged when >= 6, matching XNU), or THREAD_EXTENDED_INFO (5, 28 words). `*count` is
+// in/out in 32-bit words.
+// User/system CPU times, run_state, suspend_count, thread_id/handle, and pth_name are
+// sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
+// and THREAD_EXTENDED_INFO priorities are fixed timeshare defaults (31/31/63).
+int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* count);
 // Where a system call returns to guest code: stops there while the thread is suspended.
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 

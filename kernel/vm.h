@@ -92,6 +92,10 @@ inline bool range_in_guest(uint64_t a, uint64_t len) {
 }
 #endif
 
+// Apfelkern: the end of the low range, for code of later iDroid commits that asks for it
+// (iDroid 5ebd970 makes it depend on the guest there). Fixed here.
+inline uint64_t guest_hi() { return kGuestHi; }
+
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();
 
@@ -112,6 +116,8 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
+uint64_t mapped_bytes();
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
 // used and returns it; 0 if none. align is a power of two >= kPage.
