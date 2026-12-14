@@ -87,7 +87,11 @@ int open_flags_to_linux(int d, const char* host_path) {
     // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
     l |= O_NOFOLLOW;
     struct stat st;
-    if (!host_path || lstat(host_path, &st) != 0 || !S_ISREG(st.st_mode)) l |= O_PATH;
+    // Apfelkern: a directory too, as XNU opens it. The copy code of Foundation opens the source
+    // folder with O_SYMLINK and lists it with getattrlistbulk, which finds nothing through an
+    // O_PATH descriptor. The simulator's installd then got an app folder with no Info.plist.
+    if (!host_path || lstat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)))
+      l |= O_PATH;
   }
   return l;
 }

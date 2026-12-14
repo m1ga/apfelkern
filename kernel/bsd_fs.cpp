@@ -1447,6 +1447,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       while (true) {
         off_t pos = lseek(dfd, 0, SEEK_CUR);
         long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
+        // Apfelkern: a descriptor that cannot be read (EBADF of an O_PATH one) is an error, as
+        // on XNU, and not an empty folder.
+        if (nb < 0 && count == 0) {
+          *out = Sys::fail(d::err(errno));
+          return true;
+        }
         if (nb <= 0) break;
         bool full = false;
         for (long i = 0; i < nb;) {
