@@ -31,9 +31,45 @@ var intelDisabledAgents = map[string]string{
 	"com.apple.BTServer.cloudpairing": "/System/Library/LaunchAgents/com.apple.cloudpaird.plist",
 }
 
+// The jobs that get their XPC activities back. The value is the key of the job in the cache
+// of launchd, which is also the path of its file.
+//
+// pruneMacLaunchd takes LaunchEvents out of each agent outside macCoreAgents, and with it
+// the com.apple.xpc.activity events, the criteria of the background activities of the job.
+// diagnostics_agent registers its activity com.apple.osanalytics.submissions.submit with
+// XPC_ACTIVITY_CHECK_IN, which asks for these criteria, and reads them with no test for
+// NULL. libxpc then stopped it (_xpc_api_misuse) in each boot. Only the activity events come
+// back, so the job still starts on demand, or when its activity is due.
+var intelActivityJobs = map[string]string{
+	"com.apple.diagnostics_agent": "/System/Library/LaunchAgents/com.apple.diagnostics_agent.plist",
+}
+
+const xpcActivityEvents = "com.apple.xpc.activity"
+
+// withActivities sets the com.apple.xpc.activity events of `from` in `job`. It returns
+// whether `job` changed.
+func withActivities(job, from map[string]any) bool {
+	fromEvents, _ := from["LaunchEvents"].(map[string]any)
+	activities, ok := fromEvents[xpcActivityEvents]
+	if !ok {
+		return false
+	}
+	events, _ := job["LaunchEvents"].(map[string]any)
+	if events == nil {
+		events = map[string]any{}
+	}
+	if _, have := events[xpcActivityEvents]; have {
+		return false
+	}
+	events[xpcActivityEvents] = activities
+	job["LaunchEvents"] = events
+	return true
+}
+
 // keepIntelJobs puts the jobs of intelKeptDaemons back: into the cache of launchd from the
 // copy that pruneMacLaunchd kept, and into the folder of the job files. It takes the jobs of
-// intelDisabledAgents out of both. A second run changes nothing.
+// intelDisabledAgents out of both, and gives the jobs of intelActivityJobs their XPC
+// activities back in both. A second run changes nothing.
 func keepIntelJobs(root string) error {
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	read := func(path string) (map[string]any, error) {
@@ -90,6 +126,38 @@ func keepIntelJobs(root string) error {
 			changed = true
 		}
 		if err := os.Remove(filepath.Join(root, key)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	for _, key := range intelActivityJobs {
+		origJob, _ := origJobs[key].(map[string]any)
+		job, _ := jobs[key].(map[string]any)
+		if origJob == nil || job == nil {
+			continue
+		}
+		if withActivities(job, origJob) {
+			changed = true
+		}
+		file := filepath.Join(root, key)
+		onDisk, err := read(file)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !withActivities(onDisk, origJob) {
+			continue
+		}
+		b, err := plist.Marshal(onDisk, plist.XMLFormat)
+		if err != nil {
+			return err
+		}
+		os.Chmod(file, 0o644)
+		if err := writeFileAtomic(file, b); err != nil {
+			return err
+		}
+		if err := os.Chmod(file, 0o444); err != nil {
 			return err
 		}
 	}

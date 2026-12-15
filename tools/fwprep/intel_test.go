@@ -472,9 +472,15 @@ func TestKeepIntelJobs(t *testing.T) {
 	}
 	agent := map[string]any{"Label": "com.apple.wifi.WiFiAgent"}
 	kept := map[string]any{"Label": "com.apple.mobileassetd"}
-	write(cachePath+".orig", map[string]any{"LaunchDaemons": map[string]any{agentKey: agent, keptKey: kept}})
-	write(cachePath, map[string]any{"LaunchDaemons": map[string]any{agentKey: agent}})
+	diagKey := intelActivityJobs["com.apple.diagnostics_agent"]
+	activity := map[string]any{"com.apple.osanalytics.submissions.submit": map[string]any{"Interval": int64(3600)}}
+	diagOrig := map[string]any{"Label": "com.apple.diagnostics_agent", "LaunchEvents": map[string]any{
+		xpcActivityEvents: activity, "com.apple.notifyd.matching": map[string]any{}}}
+	diag := map[string]any{"Label": "com.apple.diagnostics_agent"}
+	write(cachePath+".orig", map[string]any{"LaunchDaemons": map[string]any{agentKey: agent, keptKey: kept, diagKey: diagOrig}})
+	write(cachePath, map[string]any{"LaunchDaemons": map[string]any{agentKey: agent, diagKey: diag}})
 	write(filepath.Join(root, agentKey), agent)
+	write(filepath.Join(root, diagKey), diag)
 	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(keptKey)), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -504,4 +510,22 @@ func TestKeepIntelJobs(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, keptKey)); err != nil {
 		t.Errorf("the job file of mobileassetd: %v", err)
 	}
+	// diagnostics_agent: the activity events come back, and no other event.
+	check := func(where string, job map[string]any) {
+		events, _ := job["LaunchEvents"].(map[string]any)
+		if _, ok := events[xpcActivityEvents]; !ok || len(events) != 1 {
+			t.Errorf("%s: the events of diagnostics_agent are %v", where, events)
+		}
+	}
+	diagJob, _ := jobs[diagKey].(map[string]any)
+	check("cache", diagJob)
+	raw, err = os.ReadFile(filepath.Join(root, diagKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk map[string]any
+	if _, err := plist.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	check("job file", onDisk)
 }
