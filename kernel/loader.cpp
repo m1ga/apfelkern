@@ -26,6 +26,8 @@
 #include "signals.h"
 #ifdef __x86_64__
 #include <cpuid.h>
+
+#include "sidt.h"  // Apfelkern
 #endif
 #include "trap.h"
 #include "vm.h"
@@ -862,6 +864,10 @@ void map_shared_cache(const char* guest_dir) {
   patch_shared_cache_fast_svc();
 #else
   patch_shared_cache_fast_syscall();
+  // Apfelkern: the processor number of the nano allocator, with no trap (sidt.h). The
+  // libsystem_malloc of the iOS simulator has no sidt.
+  if (uint64_t image = cache_image(g_cache.base, "/usr/lib/system/libsystem_malloc.dylib"))
+    ILOG(kLoad, "sidt: %zu sites rewritten", apfelkern::rewrite_sidt(image));
 #endif
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
