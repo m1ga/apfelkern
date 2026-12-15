@@ -866,8 +866,11 @@ void map_shared_cache(const char* guest_dir) {
   patch_shared_cache_fast_syscall();
   // Apfelkern: the processor number of the nano allocator, with no trap (sidt.h). The
   // libsystem_malloc of the iOS simulator has no sidt.
-  if (uint64_t image = cache_image(g_cache.base, "/usr/lib/system/libsystem_malloc.dylib"))
-    ILOG(kLoad, "sidt: %zu sites rewritten", apfelkern::rewrite_sidt(image));
+  // The call stays outside ILOG, which does not evaluate its arguments when the group is off.
+  if (uint64_t image = cache_image(g_cache.base, "/usr/lib/system/libsystem_malloc.dylib")) {
+    const size_t sidt_sites = apfelkern::rewrite_sidt(image);
+    ILOG(kLoad, "sidt: %zu sites rewritten", sidt_sites);
+  }
 #endif
   make_dynamic_region(guest_dir);
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
