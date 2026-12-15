@@ -1366,6 +1366,83 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
   return option_result(a, info);
 }
 
+// Apfelkern: the hop limits and the multicast options of IPv4 and IPv6. Darwin gives them other
+// numbers than Linux (bsd/netinet/in.h, bsd/netinet6/in6.h), and the values have the same
+// layout. An interface index in a value is the guest's: en0 becomes 0, so that the host picks
+// the interface of the route, and lo0 becomes the loopback of the host. Node sets these options
+// for mDNS (multicast-dns), and without them a Bonjour advertiser stopped with ENOPROTOOPT.
+constexpr int kIpMulticastIfIndex = -1;  // Darwin IP_MULTICAST_IFINDEX: an index, set only
+
+bool multicast_number(int level, int opt, int* lopt) {
+  if (level == IPPROTO_IP) {
+    switch (opt) {
+      case 4: *lopt = IP_TTL; return true;
+      case 9: *lopt = IP_MULTICAST_IF; return true;
+      case 10: *lopt = IP_MULTICAST_TTL; return true;
+      case 11: *lopt = IP_MULTICAST_LOOP; return true;
+      case 12: *lopt = IP_ADD_MEMBERSHIP; return true;
+      case 13: *lopt = IP_DROP_MEMBERSHIP; return true;
+      case 66: *lopt = kIpMulticastIfIndex; return true;
+    }
+  } else if (level == IPPROTO_IPV6) {
+    switch (opt) {
+      case 4: *lopt = IPV6_UNICAST_HOPS; return true;
+      case 9: *lopt = IPV6_MULTICAST_IF; return true;
+      case 10: *lopt = IPV6_MULTICAST_HOPS; return true;
+      case 11: *lopt = IPV6_MULTICAST_LOOP; return true;
+      case 12: *lopt = IPV6_ADD_MEMBERSHIP; return true;
+      case 13: *lopt = IPV6_DROP_MEMBERSHIP; return true;
+    }
+  }
+  return false;
+}
+
+uint32_t host_if_index(uint32_t guest) {
+  if (guest == kInterfaceIndex) return 0;
+  if (guest == 1) return if_nametoindex("lo");
+  return guest;
+}
+
+Sys multicast_option(int fd, const uint64_t* a, bool get, int level, int lopt) {
+  if (get) {
+    if (lopt == kIpMulticastIfIndex) return Sys::fail(d::ENOPROTOOPT_);
+    if (!vm::range_in_guest(a[4], sizeof(socklen_t))) return Sys::fail(d::EFAULT_);
+    socklen_t* len = gp<socklen_t>(a[4]);
+    if (*len && !vm::range_in_guest(a[3], *len)) return Sys::fail(d::EFAULT_);
+    return host(getsockopt(fd, level, lopt, gp<void>(a[3]), len));
+  }
+  uint8_t value[64];
+  const size_t n = a[4];
+  if (n > sizeof value) return Sys::fail(d::EINVAL_);
+  if (n && !copy_in(value, a[3], n)) return Sys::fail(d::EFAULT_);
+  if (lopt == kIpMulticastIfIndex) {
+    uint32_t index;
+    if (n != sizeof index) return Sys::fail(d::EINVAL_);
+    memcpy(&index, value, sizeof index);
+    ip_mreqn m{};
+    m.imr_ifindex = static_cast<int>(host_if_index(index));
+    return host(setsockopt(fd, level, IP_MULTICAST_IF, &m, sizeof m));
+  }
+  if (level == IPPROTO_IP && lopt == IP_MULTICAST_IF && n == sizeof(ip_mreqn)) {
+    ip_mreqn m;
+    memcpy(&m, value, sizeof m);
+    m.imr_ifindex = static_cast<int>(host_if_index(static_cast<uint32_t>(m.imr_ifindex)));
+    memcpy(value, &m, sizeof m);
+  } else if (level == IPPROTO_IPV6 && lopt == IPV6_MULTICAST_IF && n == sizeof(uint32_t)) {
+    uint32_t index;
+    memcpy(&index, value, sizeof index);
+    index = host_if_index(index);
+    memcpy(value, &index, sizeof index);
+  } else if (level == IPPROTO_IPV6 && (lopt == IPV6_ADD_MEMBERSHIP || lopt == IPV6_DROP_MEMBERSHIP) &&
+             n == sizeof(ipv6_mreq)) {
+    ipv6_mreq m;
+    memcpy(&m, value, sizeof m);
+    m.ipv6mr_interface = static_cast<int>(host_if_index(static_cast<uint32_t>(m.ipv6mr_interface)));
+    memcpy(value, &m, sizeof m);
+  }
+  return host(setsockopt(fd, level, lopt, value, static_cast<socklen_t>(n)));
+}
+
 Sys socket_option(int fd, const uint64_t* a, bool get) {
   int level = a[1], opt = a[2];
   int domain;
@@ -1392,6 +1469,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
+  // Apfelkern: the hop limits and the multicast options (multicast_option).
+  if (int lopt; multicast_number(level, opt, &lopt)) return multicast_option(fd, a, get, level, lopt);
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
   bool policy = false;       // advisory int Darwin options: set is accepted, get answers 0
