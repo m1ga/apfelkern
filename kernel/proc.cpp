@@ -39,6 +39,7 @@
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
+#include "cloexec.h"  // Apfelkern
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -334,6 +335,17 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     log_program(base ? base + 1 : path_buf);
   }
 
+  // Apfelkern: the load of a new program closes the descriptors that the guest marked
+  // close-on-exec, as XNU does in exec (cloexec.h). No host execve does it here.
+  {
+    int marked[900];
+    const int n = apfelkern::cloexec::take(marked, 900);
+    for (int i = 0; i < n; ++i) {
+      kevent::socket_gone(marked[i]);
+      trap::net_fd_closed(marked[i]);
+      close(marked[i]);
+    }
+  }
   ILOG(kLoad, "exec %s: fd0 %s", path_buf, fcntl(0, F_GETFD) >= 0 ? "open" : "closed");
   bsd_aio::reset();
   iosurface::reset();
@@ -972,6 +984,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         if (setexec) kevent::socket_gone(fd);
         trap::net_fd_closed(fd);
       }
+      // Apfelkern: an action replaces or keeps its descriptor, which is then not close-on-exec
+      // (cloexec.h). An open of the number itself keeps the flag that it asked for (below).
+      {
+        int target = fd;
+        if (type == 2) memcpy(&target, act + 8, 4);
+        if (type >= 0 && type <= 3) apfelkern::cloexec::note(target, false);
+      }
       switch (type) {
         case 0: {  // OPEN
           int oflag;
@@ -984,6 +1003,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
+            if (nfd == fd) apfelkern::cloexec::note(fd, oflag & d::O_CLOEXEC_);  // Apfelkern
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::socket_gone(fd);

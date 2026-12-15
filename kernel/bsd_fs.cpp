@@ -35,6 +35,7 @@
 #include "proc.h"
 #include "shm.h"
 #include "gen/trap_names.inc"
+#include "cloexec.h"  // Apfelkern
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -1207,6 +1208,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
                    ((flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0);
       int fds[2];
       if (pipe2(fds, lflags) != 0) { *out = Sys::fail(d::err(errno)); return true; }
+      apfelkern::cloexec::note(fds[0], flags & d::O_CLOEXEC_);  // Apfelkern
+      apfelkern::cloexec::note(fds[1], flags & d::O_CLOEXEC_);
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
@@ -1379,6 +1382,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       snprintf(hp, sizeof hp, "%s/%s", hdir, safe);
       if (n == B_shm_unlink) { *out = host(unlink(hp)); return true; }
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
+      if (!out->err) apfelkern::cloexec::note(static_cast<int>(out->v0), a[1] & d::O_CLOEXEC_);  // Apfelkern
       return true;
     }
     case B_sem_open: case B_sem_unlink: {

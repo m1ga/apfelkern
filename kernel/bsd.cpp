@@ -52,6 +52,7 @@
 #include "fsevents.h"  // Apfelkern
 #include "rootless.h"  // Apfelkern
 #include "mappedpath.h"  // Apfelkern
+#include "cloexec.h"  // Apfelkern
 #endif
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -231,7 +232,16 @@ Sys open_haptic(int flags) {
   return host(fd);
 }
 
+Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode);
+
+// Apfelkern: an open notes whether the guest asked for a close-on-exec descriptor (cloexec.h).
 Sys do_open(int64_t dirfd, uint64_t p, int dflags, int mode) {
+  Sys r = do_open_file(dirfd, p, dflags, mode);
+  if (!r.err) apfelkern::cloexec::note(static_cast<int>(r.v0), dflags & d::O_CLOEXEC_);
+  return r;
+}
+
+Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode) {
   const char* gpth = gstr(p);
   if (!gpth) return Sys::fail(d::EFAULT_);
   char host_path[path::kMax];
@@ -467,6 +477,7 @@ int fcntl_flags_from_linux(int l) {
 
 Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
+    apfelkern::cloexec::note(to, fcntl(to, F_GETFD) & FD_CLOEXEC);  // Apfelkern
     kevent::socket_duplicated(from, to);
     necp_duplicated(from, to, clofork);
   }
@@ -487,6 +498,7 @@ Sys do_fcntl(const uint64_t* a) {
     case 2: {
       int r = fcntl(fd, F_SETFD, static_cast<int>(arg));
       if (!r) necp_clofork(fd, static_cast<int>(arg & 2));
+      if (!r) apfelkern::cloexec::note(fd, arg & FD_CLOEXEC);  // Apfelkern
       return host(r);
     }
     case 3: {
@@ -1435,6 +1447,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
+      apfelkern::cloexec::note(fd, false);  // Apfelkern
       Sys r = host(close(fd));
       net_lo_closed(lo);
       return r;
@@ -1456,6 +1469,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         new_flags = a[5] ? (*gp<int>(a[5]) & FD_CLOEXEC) : 0;
       }
       if (new_flags != old_flags && fcntl(fd, F_SETFD, new_flags) < 0) return Sys::fail(d::err(errno));
+      apfelkern::cloexec::note(fd, new_flags & FD_CLOEXEC);  // Apfelkern
       if (a[5]) *gp<int>(a[5]) = old_flags;
       return Sys::ok();
     }
@@ -1714,8 +1728,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x4004667fu:  // FIONREAD
           return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
         case 0x20006601u:  // FIOCLEX
+          apfelkern::cloexec::note(static_cast<int>(a[0]), true);  // Apfelkern
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
         case 0x20006602u:  // FIONCLEX
+          apfelkern::cloexec::note(static_cast<int>(a[0]), false);  // Apfelkern
           return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
@@ -2384,6 +2400,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return Sys::fail(d::err(e2));
       }
       if (destructive & O_APPEND) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_APPEND);
+      apfelkern::cloexec::note(fd, lflags & O_CLOEXEC);  // Apfelkern
       return Sys::ok(static_cast<uint64_t>(fd));
     }
     case B_fsgetpath:
