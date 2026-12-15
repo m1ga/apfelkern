@@ -534,6 +534,21 @@ bool map_info(uint64_t addr, MapInfo* out) {
   return found;
 }
 
+// Apfelkern: true when the host mappings cover all of [lo, hi) with no gap, each readable.
+bool readable_range(uint64_t lo, uint64_t hi) {
+  uint64_t covered = lo;
+  bool ok = true;
+  visit_maps(lo, [&](uint64_t a, uint64_t b, uint64_t, int prot, bool, const char*) {
+    if (a > covered || !(prot & PROT_READ)) {
+      ok = false;
+      return false;
+    }
+    covered = b;
+    return covered < hi;
+  });
+  return ok && covered >= hi;
+}
+
 // Fast lookup of a local memory-entry mapping covering [addr, addr + len).
 bool find_local_covering(uint64_t addr, uint64_t len, LocalMap* out) {
   if (g_local_count.load(std::memory_order_relaxed) == 0) return false;
@@ -1132,7 +1147,11 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   CopyTarget target;
   int dst_prot;
   if (int kr = classify_copy_target(dst, size, &target, &dst_prot); kr) return kr;
-  if (target == CopyTarget::kBytes) return copy_bytes(src, size, dst, /*dst_checked=*/true);
+  if (target == CopyTarget::kBytes) {
+    ILOG(kVm, "vm_copy bytes %#llx+%#llx -> %#llx: the target takes bytes", (unsigned long long)src,
+         (unsigned long long)size, (unsigned long long)dst);  // Apfelkern
+    return copy_bytes(src, size, dst, /*dst_checked=*/true);
+  }
   // The snapshot keeps the destination's protection, write-protected until it is written.
   const int snap_prot = dst_prot & ~PROT_WRITE;
 
@@ -1177,12 +1196,18 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
+  // Apfelkern: the source can also be several readable mappings (a snapshot that the program
+  // wrote to, and a tail of plain memory: lsd's copy of its database). The snapshot is then one
+  // copy, and the destination and each memory entry of it share it. Before, the copy took the
+  // bytes, and each memory entry of the destination copied them again. Only a source of one
+  // private mapping is guarded for a later zero-copy.
   MapInfo mi;
-  if (map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ)) {
+  const bool single = map_info(src, &mi) && mi.lo <= src && src + size <= mi.hi && (mi.prot & PROT_READ);
+  if (single || readable_range(src, src + size)) {
     int idx = -1;
     int fd = new_backing(size, &idx, /*immutable=*/true);
     if (fd >= 0) {
-      bool guarded = !mi.shared && begin_cow_guard(src, size, mi.prot);
+      bool guarded = single && !mi.shared && begin_cow_guard(src, size, mi.prot);
       void* tmp = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
       if (tmp != MAP_FAILED) {
         safe_copy_from_guest(tmp, src, size, idx);
@@ -1220,6 +1245,8 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
     }
   }
 
+  ILOG(kVm, "vm_copy bytes %#llx+%#llx -> %#llx: the source is not readable", (unsigned long long)src,
+       (unsigned long long)size, (unsigned long long)dst);  // Apfelkern
   return copy_bytes(src, size, dst, /*dst_checked=*/true);
 }
 
